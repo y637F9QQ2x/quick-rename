@@ -276,7 +276,21 @@ SETTINGS = _settings_table()
 
 _REGISTERED = False
 _RUNNING: set = set()
+"""Keys (see :func:`_view_key`) of the views a background task of Quick Rename is changing."""
 _RUNNING_LOCK = threading.Lock()
+
+
+def _view_key(bv: Any) -> Tuple[str, int]:
+    """The key of ``bv`` in ``_RUNNING``.
+
+    Binary Ninja makes a new Python wrapper of the view for every command and
+    event, so ``id(bv)`` differs between them; a ``BinaryView`` hashes (and
+    compares) by its core handle, which every wrapper of one view shares.
+    """
+    try:
+        return ("view", hash(bv))
+    except Exception:
+        return ("id", id(bv))
 
 
 class _Cancelled(Exception):
@@ -412,7 +426,7 @@ def _config(bv: Any) -> adapter.RenameConfig:
                     if parsed.errors
                     else f"signature file {path}: {parsed.error_count} problem(s)"
                 )
-        except (OSError, QuickRenameError) as exc:
+        except (OSError, ValueError, QuickRenameError) as exc:
             notes.append(f"signature file {path} was not used: {exc}")
     return adapter.RenameConfig(
         enabled=enabled,
@@ -437,25 +451,126 @@ def _update_analysis(bv: Any) -> None:
         pass
 
 
+def _report_errors(title: str, work: Callable[[], None]) -> None:
+    """Run ``work``: cancelled prompts are silent, errors are logged and shown."""
+    try:
+        work()
+    except _Cancelled:
+        return
+    except (_UserError, QuickRenameError, OSError) as exc:
+        _message(f"{TITLE}: {title}", f"{title}: {exc}", error=True)
+    except Exception as exc:
+        adapter.log("error", f"{title} failed:\n{traceback.format_exc()}")
+        _message(f"{TITLE}: {title}", f"{title} failed unexpectedly: {exc}", error=True)
+
+
 def _command(title: str) -> Callable[[Callable[..., None]], Callable[..., None]]:
     """Wrap a command: cancelled prompts are silent, errors are logged and shown."""
 
     def decorate(func: Callable[..., None]) -> Callable[..., None]:
         @functools.wraps(func)
         def wrapper(bv: Any, *args: Any) -> None:
-            try:
-                func(bv, *args)
-            except _Cancelled:
-                return
-            except (_UserError, QuickRenameError, OSError) as exc:
-                _message(f"{TITLE}: {title}", f"{title}: {exc}", error=True)
-            except Exception as exc:
-                adapter.log("error", f"{title} failed:\n{traceback.format_exc()}")
-                _message(f"{TITLE}: {title}", f"{title} failed unexpectedly: {exc}", error=True)
+            _report_errors(title, lambda: func(bv, *args))
 
         return wrapper
 
     return decorate
+
+
+def _later(title: str, work: Callable[[], None]) -> None:
+    """Run ``work`` (feedback, dialogs) on the main thread, with the error handling of a command."""
+    _on_main_thread(lambda: _report_errors(title, work))
+
+
+class _CommandTask(bn.BackgroundTaskThread):
+    """The work of a command, done off the main thread with progress and cancellation.
+
+    ``work`` receives the task, sets its progress, polls :meth:`stopped` between
+    its steps and hands what it shows to the main thread (:func:`_later`).
+    Errors are logged and shown like those of a command.  ``running_key`` (see
+    :func:`_view_key`) is released when the task ends.
+    """
+
+    def __init__(self, title: str, work: Callable[["_CommandTask"], None], *, running_key: Any = None) -> None:
+        super().__init__(f"{TITLE}: {title}", True)
+        self.title = title
+        self.work = work
+        self.running_key = running_key
+
+    def stopped(self) -> bool:
+        """True (and logged) when the task was cancelled: the work stops before its next step."""
+        if not self.cancelled:
+            return False
+        adapter.log("info", f"{self.title} was cancelled")
+        return True
+
+    def run(self) -> None:
+        try:
+            self.work(self)
+        except _Cancelled:
+            pass
+        except (_UserError, QuickRenameError, OSError) as exc:
+            text = f"{self.title}: {exc}"
+            _on_main_thread(lambda: _message(f"{TITLE}: {self.title}", text, error=True))
+        except Exception as exc:
+            adapter.log("error", f"{self.title} failed:\n{traceback.format_exc()}")
+            text = f"{self.title} failed unexpectedly: {exc}"
+            _on_main_thread(lambda: _message(f"{TITLE}: {self.title}", text, error=True))
+        finally:
+            if self.running_key is not None:
+                with _RUNNING_LOCK:
+                    _RUNNING.discard(self.running_key)
+
+
+def _start_task(bv: Any, title: str, work: Callable[[_CommandTask], None], *, changes_view: bool) -> None:
+    """Start ``work`` in a background task.
+
+    A task that changes the view is refused while another task of Quick Rename
+    changes the same view, so two of them never write names in parallel.
+    """
+    key = None
+    if changes_view:
+        key = _view_key(bv)
+        with _RUNNING_LOCK:
+            if key in _RUNNING:
+                raise _UserError("Quick Rename is already running on this file; try again when it has finished")
+            _RUNNING.add(key)
+    try:
+        _CommandTask(title, work, running_key=key).start()
+    except BaseException:
+        if key is not None:
+            with _RUNNING_LOCK:
+                _RUNNING.discard(key)
+        raise
+
+
+def _analyse(task: _CommandTask, bv: Any, func: Any, *, log_notes: bool = True
+             ) -> Optional[Tuple[adapter.RenameConfig, adapter.FunctionOutcome]]:
+    """Read the settings and run the rules over ``func`` without writing anything; None when cancelled."""
+    task.progress = f"{TITLE}: reading the settings"
+    config = _config(bv)
+    if task.stopped():
+        return None
+    if log_notes:
+        _log_notes(config)
+    task.progress = f"{TITLE}: analysing {adapter.function_label(func)}"
+    outcome = adapter.process_function(func, config, apply=False)
+    if task.stopped():
+        return None
+    return config, outcome
+
+
+def _write_names(task: _CommandTask, bv: Any, func: Any, outcome: adapter.FunctionOutcome,
+                 only: Optional[Set[str]] = None) -> bool:
+    """Write the renames of ``outcome`` (those of the variables in ``only``) as one undo step; False when cancelled."""
+    task.progress = f"{TITLE}: renaming variables in {outcome.function}"
+    if task.stopped():
+        return False
+    with adapter.undo_group(bv):
+        if outcome.result is not None and outcome.result.renames:
+            applied = adapter.apply_renames(func, outcome.result, outcome.variables, only=only)
+            outcome.applied, outcome.failed = applied.applied, applied.failed
+    return True
 
 
 def _guard(predicate: Callable[..., bool]) -> Callable[..., bool]:
@@ -572,16 +687,15 @@ def _function_report(
 ) -> Tuple[str, str]:
     shown = result if result is not None else outcome.result
     assert shown is not None
+    # notes and the footer quote file paths, signature-file text and names: render_markdown escapes them
     markdown = render_markdown(
         shown, title=title, applied=applied, not_applied=failed, rule_labels=RULE_LABELS,
-        rule_settings=RULE_KEYS, address=outcome.address,
+        rule_settings=RULE_KEYS, address=outcome.address, notes=notes, footer=footer,
     )
     text = render_text(shown, title=title, applied=applied, not_applied=failed, rule_labels=RULE_LABELS)
     if notes:
-        markdown += "\n## Notes\n\n" + "\n".join(f"- {note}" for note in notes) + "\n"
         text += "".join(f"  note: {note}\n" for note in notes)
     if footer:
-        markdown += "\n" + footer + "\n"
         text += footer + "\n"
     return markdown, text
 
@@ -616,16 +730,27 @@ def _after_apply(bv: Any, outcome: adapter.FunctionOutcome, config: adapter.Rena
 # ------------------------------------------------------------------ commands
 
 
+# Each command asks its questions on the main thread, does its work (reading the signature file, building
+# the model, running the rules, writing names) in a cancellable background task and shows the result on
+# the main thread again.
+
+
 @_command("Rename Variables")
 def rename_function(bv: Any, func: Any) -> None:
-    config = _config(bv)
-    _log_notes(config)
-    with adapter.undo_group(bv):
-        outcome = adapter.process_function(func, config, apply=True)
-    if outcome.result is None:
-        _unavailable(bv, func, outcome, "Rename Variables")
-        return
-    _after_apply(bv, outcome, config, "Rename Variables", f"in {outcome.function}")
+    title = "Rename Variables"
+
+    def work(task: _CommandTask) -> None:
+        steps = _analyse(task, bv, func)
+        if steps is None:
+            return
+        config, outcome = steps
+        if outcome.result is None:
+            _later(title, lambda: _unavailable(bv, func, outcome, title))
+            return
+        if _write_names(task, bv, func, outcome):
+            _later(title, lambda: _after_apply(bv, outcome, config, title, f"in {outcome.function}"))
+
+    _start_task(bv, title, work, changes_view=True)
 
 
 def _instruction_function(instr: Any) -> Any:
@@ -638,34 +763,50 @@ def _instruction_function(instr: Any) -> Any:
 
 @_command("Rename Variables on This Line")
 def rename_line(bv: Any, instr: Any) -> None:
+    title = "Rename Variables on This Line"
     func = _instruction_function(instr)
-    names = adapter.line_variables(func, instr)
-    config = _config(bv)
-    _log_notes(config)
-    with adapter.undo_group(bv):
-        outcome = adapter.process_function(func, config, apply=True, only=names)
-    if outcome.result is None:
-        _unavailable(bv, func, outcome, "Rename Variables on This Line")
-        return
-    line = RenameResult(
-        outcome.result.function,
-        tuple(rename for rename in outcome.result.renames if rename.old in names),
-        outcome.result.passes,
-        outcome.result.converged,
-        tuple(skip for skip in outcome.result.skipped if skip.var in names),
-        outcome.result.errors,
-    )
-    line_outcome = adapter.FunctionOutcome(
-        outcome.function, outcome.address, line, outcome.applied, outcome.failed, outcome.notes,
-        auto_count=sum(1 for name in names if name in outcome.variables),
-    )
-    _after_apply(bv, line_outcome, config, "Rename Variables on This Line", "on this line", result=line)
+
+    def work(task: _CommandTask) -> None:
+        task.progress = f"{TITLE}: reading the line"
+        names = adapter.line_variables(func, instr)
+        steps = _analyse(task, bv, func)
+        if steps is None:
+            return
+        config, outcome = steps
+        if outcome.result is None:
+            _later(title, lambda: _unavailable(bv, func, outcome, title))
+            return
+        if not _write_names(task, bv, func, outcome, only=names):
+            return
+        line = RenameResult(
+            outcome.result.function,
+            tuple(rename for rename in outcome.result.renames if rename.old in names),
+            outcome.result.passes,
+            outcome.result.converged,
+            tuple(skip for skip in outcome.result.skipped if skip.var in names),
+            outcome.result.errors,
+        )
+        line_outcome = adapter.FunctionOutcome(
+            outcome.function, outcome.address, line, outcome.applied, outcome.failed, outcome.notes,
+            auto_count=sum(1 for name in names if name in outcome.variables),
+        )
+        _later(title, lambda: _after_apply(bv, line_outcome, config, title, "on this line", result=line))
+
+    _start_task(bv, title, work, changes_view=True)
 
 
 @_command("Preview Renames")
 def preview_renames(bv: Any, func: Any) -> None:
-    config = _config(bv)
-    outcome = adapter.process_function(func, config, apply=False)
+    def work(task: _CommandTask) -> None:
+        steps = _analyse(task, bv, func, log_notes=False)
+        if steps is not None:
+            config, outcome = steps
+            _later("Preview Renames", lambda: _show_preview(bv, func, config, outcome))
+
+    _start_task(bv, "Preview Renames", work, changes_view=False)
+
+
+def _show_preview(bv: Any, func: Any, config: adapter.RenameConfig, outcome: adapter.FunctionOutcome) -> None:
     if outcome.result is None:
         _unavailable(bv, func, outcome, "Preview Renames")
         return
@@ -690,13 +831,23 @@ def _form_label(rename: Any) -> str:
 
 @_command("Apply Selected Renames")
 def apply_selected(bv: Any, func: Any) -> None:
-    config = _config(bv)
-    _log_notes(config)
-    outcome = adapter.process_function(func, config, apply=False)
+    def work(task: _CommandTask) -> None:
+        steps = _analyse(task, bv, func)
+        if steps is not None:
+            config, outcome = steps
+            _later("Apply Selected Renames", lambda: _choose_renames(bv, func, config, outcome))
+
+    _start_task(bv, "Apply Selected Renames", work, changes_view=False)
+
+
+def _choose_renames(bv: Any, func: Any, config: adapter.RenameConfig, outcome: adapter.FunctionOutcome) -> None:
+    """The form of Apply Selected Renames (on the main thread); the chosen names are written in another task."""
+    title = "Apply Selected Renames"
     if outcome.result is None:
-        _unavailable(bv, func, outcome, "Apply Selected Renames")
+        _unavailable(bv, func, outcome, title)
         return
-    renames = list(outcome.result.renames)
+    result = outcome.result
+    renames = list(result.renames)
     if not renames:
         unshown = _unshown_notes(config)
         _message(f"{TITLE}: Apply Selected Renames", _nothing_renamed(outcome, f"in {outcome.function}", "needs a new name",
@@ -719,16 +870,19 @@ def apply_selected(bv: Any, func: Any) -> None:
     if not chosen:
         adapter.log("info", f"{outcome.function}: no rename selected")
         return
-    with adapter.undo_group(bv):
-        applied = adapter.apply_renames(func, outcome.result, outcome.variables, only=chosen)
-    outcome.applied, outcome.failed = applied.applied, applied.failed
-    selected = RenameResult(
-        outcome.result.function,
-        tuple(rename for rename in renames if rename.old in chosen),
-        outcome.result.passes,
-        outcome.result.converged,
-    )
-    _after_apply(bv, outcome, config, "Apply Selected Renames", f"in {outcome.function}", result=selected)
+
+    def work(task: _CommandTask) -> None:
+        if not _write_names(task, bv, func, outcome, only=chosen):
+            return
+        selected = RenameResult(
+            result.function,
+            tuple(rename for rename in renames if rename.old in chosen),
+            result.passes,
+            result.converged,
+        )
+        _later(title, lambda: _after_apply(bv, outcome, config, title, f"in {outcome.function}", result=selected))
+
+    _start_task(bv, title, work, changes_view=True)
 
 
 def callee_closure(func: Any, limit: int = 100_000) -> List[Any]:
@@ -755,6 +909,7 @@ class RenameAllTask(bn.BackgroundTaskThread):
     ``auto_run`` marks the run of Rename After Initial Analysis: when it fails before its renames were
     committed (the transaction rolled them back), the file's auto-run mark is removed again, so the next
     initial analysis of the file retries instead of the file never being renamed automatically.
+    ``running_key`` (see :func:`_view_key`) is released from ``_RUNNING`` when the run ends.
     """
 
     def __init__(
@@ -769,6 +924,7 @@ class RenameAllTask(bn.BackgroundTaskThread):
         scope: str = "all functions",
         quiet: bool = False,
         auto_run: bool = False,
+        running_key: Any = None,
     ) -> None:
         verb = "renaming" if apply else "previewing"
         super().__init__(f"Quick Rename: {verb} variables", True)
@@ -781,6 +937,7 @@ class RenameAllTask(bn.BackgroundTaskThread):
         self.scope = scope
         self.quiet = quiet
         self.auto_run = auto_run
+        self.running_key = running_key
         self.entries: List[FunctionSummary] = []
         self.skipped_library = 0
         self.was_cancelled = False
@@ -807,7 +964,6 @@ class RenameAllTask(bn.BackgroundTaskThread):
             return outcome
 
     def run(self) -> None:
-        key = id(self.bv)
         try:
             functions = self._functions()
             total = len(functions)
@@ -853,8 +1009,9 @@ class RenameAllTask(bn.BackgroundTaskThread):
             text = f"{self._title()} failed: {exc}.{consequence}"
             _on_main_thread(lambda: _message(f"{TITLE}: {self._title()}", text, error=True))
         finally:
-            with _RUNNING_LOCK:
-                _RUNNING.discard(key)
+            if self.running_key is not None:
+                with _RUNNING_LOCK:
+                    _RUNNING.discard(self.running_key)
 
     def _title(self) -> str:
         if self.selection is not None:
@@ -910,7 +1067,7 @@ def _start_all(
     auto_run: bool = False,
 ) -> bool:
     """Start a run over all functions (or ``functions``); False when the user declined."""
-    key = id(bv)
+    key = _view_key(bv)
     with _RUNNING_LOCK:
         if key in _RUNNING:
             raise _UserError("Quick Rename is already running over several functions of this file")
@@ -935,7 +1092,7 @@ def _start_all(
         _log_notes(config)
         sweeps = _setting_int(settings, SETTING_SWEEPS, 1, bv)
         RenameAllTask(bv, config, apply=apply, sweeps=sweeps, skip_library=skip_library, functions=functions,
-                      scope=scope, quiet=quiet, auto_run=auto_run).start()
+                      scope=scope, quiet=quiet, auto_run=auto_run, running_key=key).start()
         return True
     except BaseException:
         with _RUNNING_LOCK:
@@ -972,46 +1129,99 @@ def _reset_text(label: str, outcome: adapter.ResetOutcome) -> str:
 
 @_command("Reset Quick Rename Names")
 def reset_names(bv: Any, func: Any) -> None:
-    with adapter.undo_group(bv):
-        outcome = adapter.reset_function(func)
-    if outcome.restored:
-        _update_analysis(bv)
-    _message(f"{TITLE}: Reset Quick Rename Names", _reset_text(adapter.function_label(func), outcome))
+    title = "Reset Quick Rename Names"
+
+    def work(task: _CommandTask) -> None:
+        label = adapter.function_label(func)
+        task.progress = f"{TITLE}: restoring the earlier names in {label}"
+        if task.stopped():
+            return
+        with adapter.undo_group(bv):
+            outcome = adapter.reset_function(func)
+        if outcome.restored:
+            _update_analysis(bv)
+        text = _reset_text(label, outcome)
+        _later(title, lambda: _message(f"{TITLE}: {title}", text))
+
+    _start_task(bv, title, work, changes_view=True)
 
 
-@_command("Reset Quick Rename Names in All Functions")
+_RESET_ALL = "Reset Quick Rename Names in All Functions"
+
+
+@_command(_RESET_ALL)
 def reset_all(bv: Any) -> None:
-    functions = [func for func in list(bv.functions) if adapter.recorded_names(func)]
+    def scan(task: _CommandTask) -> None:
+        functions = list(bv.functions)
+        found: List[Any] = []
+        for index, func in enumerate(functions):
+            if index % 256 == 0:
+                task.progress = f"{TITLE}: looking for renamed variables ({index} of {len(functions)} functions)"
+                if task.stopped():
+                    return
+            if adapter.recorded_names(func):
+                found.append(func)
+        _later(_RESET_ALL, lambda: _confirm_reset_all(bv, found))
+
+    _start_task(bv, _RESET_ALL, scan, changes_view=False)
+
+
+def _confirm_reset_all(bv: Any, functions: List[Any]) -> None:
+    """Ask (on the main thread), then restore the names in ``functions`` in a task, as one undo step."""
     if not functions:
-        _message(f"{TITLE}: Reset Quick Rename Names in All Functions", "Quick Rename has not renamed any variable in this file.")
+        _message(f"{TITLE}: {_RESET_ALL}", "Quick Rename has not renamed any variable in this file.")
         return
     if _setting_bool(bn.Settings(), SETTING_CONFIRM_ALL, True, bv):
         question = (
             f"Restore the names the variables of {len(functions)} function(s) had before Quick Rename renamed them?\n\n"
             "Names you changed since are kept. This is one undo step (Edit > Undo)."
         )
-        if not _ask_yes_no(f"{TITLE}: Reset Quick Rename Names in All Functions", question):
+        if not _ask_yes_no(f"{TITLE}: {_RESET_ALL}", question):
             return
-    restored = 0
-    kept = 0
-    with adapter.undo_group(bv):
-        for func in functions:
-            outcome = adapter.reset_function(func)
-            restored += len(outcome.restored)
-            kept += len(outcome.kept)
-    if restored:
-        _update_analysis(bv)
-    text = f"Restored the earlier names of {restored} variable(s) in {len(functions)} function(s)."
-    if kept:
-        text += f" {kept} variable(s) renamed since were kept."
-    _message(f"{TITLE}: Reset Quick Rename Names in All Functions", text)
+
+    def work(task: _CommandTask) -> None:
+        restored = 0
+        kept = 0
+        done = 0
+        with adapter.undo_group(bv):
+            for index, func in enumerate(functions):
+                if index % 64 == 0:
+                    task.progress = f"{TITLE}: restoring the earlier names ({index} of {len(functions)} functions)"
+                    if task.stopped():
+                        break
+                outcome = adapter.reset_function(func)
+                restored += len(outcome.restored)
+                kept += len(outcome.kept)
+                done += 1
+        if restored:
+            _update_analysis(bv)
+        text = f"Restored the earlier names of {restored} variable(s) in {done} function(s)."
+        if kept:
+            text += f" {kept} variable(s) renamed since were kept."
+        if done < len(functions):
+            text += (f" Cancelled: the other {len(functions) - done} function(s) were left as they are; "
+                     "Edit > Undo reverts the names restored so far in one step.")
+        _later(_RESET_ALL, lambda: _message(f"{TITLE}: {_RESET_ALL}", text))
+
+    _start_task(bv, _RESET_ALL, work, changes_view=True)
 
 
 @_command("Check Signature File")
 def check_signature_file(bv: Any) -> None:
     configured = _setting_str(bn.Settings(), SETTING_SIGNATURE_FILE, bv).strip()
     path = configured or _ask_open("Signature file to check", "Signature files (*.h *.txt);;All Files (*)")
-    _, parsed = adapter.load_signature_file(path)
+
+    def work(task: _CommandTask) -> None:
+        task.progress = f"{TITLE}: reading the signature file"
+        _, parsed = adapter.load_signature_file(path)
+        if not task.stopped():
+            _later("Check Signature File", lambda: _show_signature_check(path, bool(configured), parsed))
+
+    _start_task(bv, "Check Signature File", work, changes_view=False)
+
+
+def _show_signature_check(path: str, configured: bool, parsed: Any) -> None:
+    """The result of Check Signature File (on the main thread); a file the user chose may become the setting."""
     lines = [
         f"{path}: {len(parsed.signatures)} prototype(s) read, {parsed.ignored} other declaration(s) skipped, "
         f"{parsed.error_count} problem(s)."
@@ -1044,17 +1254,29 @@ def export_builtin_signatures(bv: Any) -> None:
 
 @_command("Export Function Model")
 def export_function_model(bv: Any, func: Any) -> None:
-    config = _config(bv)
-    build = adapter.build_model(func, use_binary_types=config.use_binary_types, improve_auto_names=config.improve_auto_names)
-    name = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in build.model.name)[:64] or "function"
+    title = "Export Function Model"
+    label = adapter.function_label(func)  # the model's name
+    name = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in label)[:64] or "function"
     path = _ask_save("Save the function model as", "JSON (*.json);;All Files (*)", f"{name}.quick_rename.json")
-    _write_text(path, dumps_model(build.model, indent=1))
-    _message(
-        f"{TITLE}: Export Function Model",
-        f"Wrote the model of {build.model.name} ({len(build.model.vars)} variables, {len(build.model.stmts)} statements) "
-        f"to {path}.\n\nIt contains the function's string literals, the names of the functions and globals it uses and "
-        "its variable types. Review it before sharing it.",
-    )
+
+    def work(task: _CommandTask) -> None:
+        task.progress = f"{TITLE}: reading the settings"
+        config = _config(bv)
+        if task.stopped():
+            return
+        task.progress = f"{TITLE}: building the model of {label}"
+        build = adapter.build_model(func, use_binary_types=config.use_binary_types, improve_auto_names=config.improve_auto_names)
+        if task.stopped():
+            return
+        _write_text(path, dumps_model(build.model, indent=1))
+        text = (
+            f"Wrote the model of {build.model.name} ({len(build.model.vars)} variables, {len(build.model.stmts)} statements) "
+            f"to {path}.\n\nIt contains the function's string literals, the names of the functions and globals it uses and "
+            "its variable types. Review it before sharing it."
+        )
+        _later(title, lambda: _message(f"{TITLE}: {title}", text))
+
+    _start_task(bv, title, work, changes_view=False)
 
 
 def _on_initial_analysis(bv: Any) -> None:
@@ -1197,7 +1419,8 @@ def _register_settings() -> None:
     settings = bn.Settings()
     settings.register_group(SETTINGS_GROUP, TITLE)
     for key, properties in SETTINGS:
-        if not settings.register_setting(key, json.dumps(properties)):
+        # False for a key that is already registered (another copy of the plugin, a reload): that is fine
+        if not settings.register_setting(key, json.dumps(properties)) and not settings.contains(key):
             adapter.log("warn", f"could not register setting {key}")
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import binaryninja as bn
 import pytest
@@ -49,6 +50,9 @@ def command(name):
 
 def test_settings_are_registered(registered):
     assert bn.Settings.groups == {"quick_rename": "Quick Rename"}
+    # one group named after the package, every key inside it (the names the first release already used)
+    assert plugin.SETTINGS_GROUP == "quick_rename"
+    assert all(key.startswith(plugin.SETTINGS_GROUP + ".") for key, _ in plugin.SETTINGS)
     assert set(bn.Settings.schema) == {key for key, _ in plugin.SETTINGS}
     assert bn.Settings.rejected == []
     schema = bn.Settings.schema
@@ -179,10 +183,48 @@ def test_rename_all_can_be_cancelled(registered, view):
 
 
 def test_rename_all_refuses_to_run_twice(registered, view):
-    plugin._RUNNING.add(id(view))
+    plugin._RUNNING.add(plugin._view_key(view))
     command("Rename Variables in All Functions").action(view)
     assert any("already running" in text for text in bn.logged("error"))
     assert bn.BackgroundTaskThread.started == []
+
+
+class OtherWrapper:
+    """Another Python object for the same view, as the real API makes one for every command and event:
+    attributes come from the view, and it hashes and compares like the view (by its core handle)."""
+
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)
+
+    def __hash__(self):
+        return hash(self._wrapped)
+
+    def __eq__(self, other):
+        return self._wrapped is getattr(other, "_wrapped", other)
+
+
+def test_the_running_guard_knows_every_wrapper_of_a_view(registered, view):
+    func = make_function(view)
+    assert plugin._view_key(OtherWrapper(view)) == plugin._view_key(view)
+    plugin._RUNNING.add(plugin._view_key(view))
+    command("Rename Variables in All Functions").action(OtherWrapper(view))
+    assert any("already running" in text for text in bn.logged("error"))
+    assert bn.BackgroundTaskThread.started == []
+    command("Rename Variables").action(OtherWrapper(view), func)  # a single-function writer waits as well
+    assert bn.BackgroundTaskThread.started == [] and func.vars[0].name == "rax_1"
+    plugin._RUNNING.clear()
+    command("Rename Variables in All Functions").action(OtherWrapper(view))
+    assert len(bn.BackgroundTaskThread.started) == 1 and func.vars[0].name == "mem"
+    assert plugin._RUNNING == set()
+
+    class Unhashable:
+        __hash__ = None
+
+    odd = Unhashable()
+    assert plugin._view_key(odd) == ("id", id(odd))
 
 
 def test_rename_all_survives_unexpected_errors(registered, view, monkeypatch):
@@ -296,3 +338,120 @@ def test_main_thread_helper_without_ui():
     bn.set_ui_enabled(True)
     plugin._on_main_thread(lambda: calls.append(2))
     assert calls == [1, 2]
+
+
+# ------------------------------------------------------ background work
+
+
+@pytest.mark.parametrize(
+    "name, target",
+    [
+        ("Rename Variables", "function"),
+        ("Rename Variables on This Line", "line"),
+        ("Preview Renames", "function"),
+        ("Reset Quick Rename Names", "function"),
+        ("Export Function Model...", "function"),
+        ("Check Signature File...", "view"),
+    ],
+)
+def test_commands_work_in_one_cancellable_background_task(registered, view, tmp_path, name, target):
+    func = make_function(view)
+    signature_file = tmp_path / "sigs.h"
+    signature_file.write_text("int mine(int alpha);\n", encoding="utf-8")
+    bn.Settings().set_string("quick_rename.signatureFile", str(signature_file))
+    bn.queue_answers("get_save_filename_input", str(tmp_path / "model.json"))
+    if target == "line":
+        line = func.root.body[1]
+        line.function = bn.HighLevelILFunction(func.root, func)
+        args = (view, line)
+    else:
+        args = (view, func) if target == "function" else (view,)
+    command(name).action(*args)
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.can_cancel is True and task.finished and len(task.progress_history) > 1
+    assert plugin._RUNNING == set() and not bn.logged("error")
+
+
+def test_a_cancelled_command_writes_nothing(registered, view):
+    func = make_function(view)
+    for updates in (1, 2, 3):  # cancelled after reading the settings, after the rules ran, before writing
+        bn.BackgroundTaskThread.cancel_after_updates = updates
+        command("Rename Variables").action(view, func)
+        assert bn.BackgroundTaskThread.started[-1].cancelled
+        assert [var.name for var in func.vars] == ["rax_1", "var_18"] and view.transactions == []
+        assert plugin._RUNNING == set()
+    assert sum("Rename Variables was cancelled" in text for text in bn.logged("info")) == 3
+    bn.BackgroundTaskThread.cancel_after_updates = None
+    command("Rename Variables").action(view, func)
+    assert [var.name for var in func.vars] == ["mem", "str_etc_passwd"] and view.transactions == ["begin", "commit"]
+
+
+def test_apply_selected_asks_on_the_main_thread_between_two_tasks(registered, view, monkeypatch):
+    func = make_function(view)
+    queued = []
+    monkeypatch.setattr(bn, "execute_on_main_thread", queued.append)  # a main thread that runs the calls later
+    bn.set_ui_enabled(True)
+    command("Apply Selected Renames...").action(view, func)
+    tasks = bn.BackgroundTaskThread.started
+    assert len(tasks) == 1 and tasks[0].finished and tasks[0].can_cancel and len(queued) == 1
+    assert [call for call in bn.interaction_calls if call[0] == "get_form_input"] == []  # not shown in the task
+    assert view.transactions == []
+    queued.pop(0)()  # the main thread shows the form and starts the task that writes the names
+    assert [call[0] for call in bn.interaction_calls] == ["get_form_input"]
+    assert len(tasks) == 2 and tasks[1].finished and tasks[1].can_cancel
+    assert [var.name for var in func.vars] == ["mem", "str_etc_passwd"] and view.transactions == ["begin", "commit"]
+    while queued:
+        queued.pop(0)()
+    assert plugin._RUNNING == set() and not bn.logged("error")
+
+
+def test_reset_all_counts_in_a_task_and_resets_in_another(registered, view):
+    first, second = make_function(view), make_function(view, 0x2000)
+    command("Rename Variables").action(view, first)
+    command("Rename Variables").action(view, second)
+    started = len(bn.BackgroundTaskThread.started)
+    command("Reset Quick Rename Names in All Functions").action(view)
+    tasks = bn.BackgroundTaskThread.started[started:]
+    assert len(tasks) == 2 and all(task.can_cancel and task.finished for task in tasks)
+    assert [var.name for var in first.vars] == ["rax_1", "var_18"] and [var.name for var in second.vars] == ["rax_1", "var_18"]
+    assert any("Restored the earlier names of 4 variable(s) in 2 function(s)." in text for text in bn.logged("info"))
+
+
+@pytest.mark.parametrize("path", [r"\\attacker\share\sigs.h", "//attacker/share/sigs.h", "a\x00b.h"])
+def test_unusable_signature_file_paths_are_noted_and_renaming_goes_on(registered, view, path):
+    # e.g. a signature file path stored in a database (resource scope) that points at a network share
+    func = make_function(view)
+    bn.Settings().set_string("quick_rename.signatureFile", path)
+    bn.set_ui_enabled(True)
+    command("Rename Variables").action(view, func)
+    assert [var.name for var in func.vars] == ["mem", "str_etc_passwd"]
+    assert any("was not used" in text for text in bn.logged("warn"))
+    assert not any("failed" in box["text"] for box in bn.message_boxes) and not bn.logged("error")
+    config = plugin._config(view)
+    assert config.file_layer is None and config.notes_version[1:] == (None, None)
+
+
+def test_registering_again_does_not_warn_about_existing_settings(registered, monkeypatch):
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+    assert plugin.register() is True  # a second copy of the plugin, or a reload: the keys exist already
+    assert not any("could not register setting" in text for text in bn.logged("warn"))
+    assert set(bn.Settings.schema) == {key for key, _ in plugin.SETTINGS}
+    bn.Settings.reset_all_state()
+    monkeypatch.setattr(bn.Settings, "register_setting", lambda self, key, properties: False)
+    plugin._register_settings()  # refused and not there: that is worth a warning
+    warnings = [text for text in bn.logged("warn") if "could not register setting" in text]
+    assert len(warnings) == len(plugin.SETTINGS)
+
+
+def _outside_code_spans(markdown):
+    """``markdown`` without its code spans (a run of backticks up to the next run of the same length)."""
+    return re.sub(r"(`+)(?!`).*?(?<!`)\1(?!`)", "", markdown)
+
+
+def test_reports_cannot_be_given_links_through_names(registered, view):
+    func = make_function(view, 0x1000, "a``[x](https://e)``")
+    command("Preview Renames").action(view, func)
+    contents = bn.reports[-1]["contents"]
+    assert "``` a``[x](https://e)`` ```" in contents  # the name, in a code span it cannot close
+    assert "[x](" not in _outside_code_spans(contents)
+    assert "[0x1000](binaryninja://?expr=0x1000)" in contents  # the report's own link stays

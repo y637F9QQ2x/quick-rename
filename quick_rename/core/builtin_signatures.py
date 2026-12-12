@@ -1,11 +1,17 @@
 """Parameter names of common C library, POSIX and Windows API functions.
 
-Parameter names follow the Linux man-pages project for the C library and POSIX,
-the Linux Standard Base for glibc's ``__*_chk`` functions, and the Microsoft
-Win32/WDK reference for the Windows API.  Windows functions are listed under
-their ``W`` name; lookups also find the ``A`` variant.  A ``-> name`` annotation
-gives the name used for a variable that receives the return value; ``-> =param``
-says that the function returns that parameter (``strcpy`` returns ``dest``).
+The list holds only interface facts written for this plugin: function names,
+parameter types and the parameter names of the public documentation (the Linux
+man-pages project for the C library and POSIX, the Linux Standard Base for
+glibc's ``__*_chk`` functions, the Microsoft Win32 and Windows Driver Kit
+reference for the Windows API).  No header file and no documentation text is
+copied.  The two undocumented loader functions ``LdrGetProcedureAddress`` and
+``GetProcAddressForCaller`` use the parameter names of the documented
+``GetProcAddress`` and plain descriptive words.  Windows functions are listed
+under their ``W`` name; lookups also find the ``A`` variant.  A ``-> name``
+annotation gives the name used for a variable that receives the return value;
+``-> =param`` says that the function returns that parameter (``strcpy``
+returns ``dest``).  The ``-> ...`` annotations are this plugin's own.
 """
 
 from __future__ import annotations
@@ -610,7 +616,7 @@ NTSTATUS PsCreateSystemThread(PHANDLE ThreadHandle, ULONG DesiredAccess, POBJECT
 NTSTATUS PsLookupProcessByProcessId(HANDLE ProcessId, PEPROCESS *Process) -> status;
 ULONG DbgPrint(PCSTR Format, ...);
 PVOID MmGetSystemRoutineAddress(PUNICODE_STRING SystemRoutineName);
-NTSTATUS LdrGetProcedureAddress(PVOID DllHandle, PANSI_STRING ProcedureName, ULONG ProcedureNumber, PVOID *ProcedureAddress) -> status;
+NTSTATUS LdrGetProcedureAddress(PVOID hModule, PANSI_STRING lpProcName, ULONG Ordinal, PVOID *lpProcAddress) -> status;
 NTSTATUS RtlStringCchCopyW(NTSTRSAFE_PWSTR pszDest, size_t cchDest, NTSTRSAFE_PCWSTR pszSrc) -> status;
 NTSTATUS RtlStringCbCopyW(NTSTRSAFE_PWSTR pszDest, size_t cbDest, NTSTRSAFE_PCWSTR pszSrc) -> status;
 NTSTATUS RtlStringCchPrintfW(NTSTRSAFE_PWSTR pszDest, size_t cchDest, NTSTRSAFE_PCWSTR pszFormat, ...) -> status;

@@ -8,6 +8,7 @@ import re
 from quick_rename.core.builtin_signatures import BUILTIN_SIGNATURES
 from quick_rename.core.engine import MAX_PASSES, RenameEngine
 from quick_rename.core.models import AddrOf, Assign, Call, Const, FuncModel, StrConst, Var
+from quick_rename.core import signatures as sigmod
 from quick_rename.core.rules import ReturnValueRule, default_rules
 from quick_rename.core.signatures import parse_signatures
 
@@ -67,6 +68,75 @@ def test_numbers_and_examples_in_the_text():
         assert f"`{target}` gives `{name}`" in text
     for entry in ("main", "wmain", "WinMain", "wWinMain", "DllMain", "DllEntryPoint", "ServiceMain", "DriverEntry"):
         assert BUILTIN_SIGNATURES.get(entry) is not None and f"`{entry}`" in text
+
+
+def _prior_art() -> str:
+    text = _readme()
+    assert "## Prior art" in text and text.index("## Prior art") < text.index("## Development")
+    return " ".join(text[text.index("## Prior art"):text.index("## Development")].split())
+
+
+def test_prior_art_is_credited():
+    section = _prior_art()
+    for credited in (
+        "IDA Pro", "Hex-Rays SA", "proprietary license", "Igor Skochinsky",
+        "https://hex-rays.com/blog/igors-tip-of-the-week-76-quick-rename", "IDA 7.6",
+        "Binary Ninja", "Vector 35 Inc.", "Automatic Variable Naming", "Sidekick",
+        "https://github.com/Vector35/binaryninja-api/issues/2967", "agnosticlines",
+        "Linux man-pages project", "Linux Standard Base", "Microsoft",
+        "No code from these projects is used; this implementation follows the public",
+        "not affiliated with or endorsed by Hex-Rays SA, Vector 35 Inc.",
+    ):
+        assert credited in section, credited
+
+
+def test_prior_art_claims_no_superiority():
+    section = _prior_art().lower()
+    for claim in ("first", "only tool", "best", "better", "faster", "superior", "unique", "unlike"):
+        assert not re.search(r"\b" + re.escape(claim) + r"\b", section), claim
+    assert "small, independent helper that covers only part" in section
+
+
+def test_intro_points_to_the_prior_art():
+    intro = " ".join(_readme().split("## Where the commands are")[0].split())
+    assert "Hex-Rays describes for the IDA Pro decompiler (see [Prior art](#prior-art))" in intro
+
+
+def test_builtin_parameter_name_sources_are_stated():
+    text = " ".join(_readme().split())
+    assert "Its parameter names follow the public documentation" in text
+    assert "`LdrGetProcedureAddress` and `GetProcAddressForCaller` use the parameter names of the documented `GetProcAddress`" in text
+    assert "The list holds only function names, parameter types and parameter names, written for this plugin." in text
+
+
+def test_auto_run_state_key_and_its_migration_are_documented():
+    from quick_rename import bn_adapter
+
+    text = " ".join(_readme().split())
+    assert f"view metadata `{bn_adapter.STATE_KEY}`" in text
+    assert f"stored as `{bn_adapter.LEGACY_AUTO_RUN_KEY}` is still honoured" in text
+
+
+def test_copied_release_workflow_is_credited():
+    development = " ".join(_readme()[_readme().index("## Development"):_readme().index("## License")].split())
+    assert ("`.github/workflows/release.yml` is the release workflow of Vector 35's "
+            "[sample_plugin](https://github.com/Vector35/sample_plugin) (MIT license)") in development
+    with open(os.path.join(ROOT, ".github", "workflows", "release.yml"), encoding="utf-8") as handle:
+        assert "Vector35/plugin_actions@v1" in handle.read()
+
+
+def test_development_lists_the_environment_variables():
+    text = _readme()
+    development = text[text.index("## Development"):]
+    assert "| `BN_API_PATH` |" in development and "tests/test_api_conformance.py" in development
+    assert os.path.isfile(os.path.join(ROOT, "tests", "test_api_conformance.py"))
+
+
+def test_signature_file_limits_in_the_text():
+    text = " ".join(_readme().split())
+    assert f"A string literal longer than {sigmod.MAX_STRING_LITERAL} characters counts as unterminated" in text
+    assert f"at most {sigmod.MAX_TOKENS:,} tokens" in text
+    assert f"may be up to {sigmod.MAX_SIGNATURE_FILE_BYTES // (1024 * 1024)} MiB" in text
 
 
 def test_generic_names_are_fallbacks_as_described():

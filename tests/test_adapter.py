@@ -11,6 +11,7 @@ from binaryninja import HLIL, Symbol, SymbolType, Type, TypeClass, VariableSourc
 from quick_rename import bn_adapter as adapter
 from quick_rename.core.builtin_signatures import BUILTIN_SIGNATURES
 from quick_rename.core.engine import Rename, RenameResult
+from quick_rename.core.errors import ModelError
 from quick_rename.core.models import MAX_DEPTH, AddrOf, Assign, BinOp, Call, Const, FieldAccess, StrConst, UnaryOp, Var
 from quick_rename.core.signatures import Param, Signature
 
@@ -258,12 +259,37 @@ def test_large_functions_are_truncated():
     deep = HLIL.var(x)
     for _ in range(300):
         deep = HLIL.unary("HLIL_NEG", deep)
-    func.root = HLIL.block(HLIL.assign(HLIL.var(x), deep))
+    # one expression nested too deeply is cut off on its own: the statements after it are still analysed
+    func.root = HLIL.block(HLIL.assign(HLIL.var(x), deep), HLIL.assign(HLIL.var(x), HLIL.const(7)))
     build = adapter.build_model(func)
-    assert build.truncated and build.model.stmts[0].depth == adapter.EXPR_DEPTH_LIMIT + 1 < MAX_DEPTH
+    assert not build.truncated and build.model.stmts[0].depth == adapter.EXPR_DEPTH_LIMIT + 1 < MAX_DEPTH
+    assert build.model.stmts[1] == Assign(build.model.table()["var_8"], Const(7))
+    assert any("nested more than" in note for note in build.notes)
+    assert not any("too large" in note for note in build.notes)
     wide = HLIL.struct_init(*[HLIL.const(index) for index in range(500)])
     func.root = HLIL.block(wide)
     assert adapter.build_model(func).model.stmts[0].depth < 20
+
+
+def test_a_statement_that_cannot_be_modelled_is_skipped_alone(monkeypatch):
+    bv = make_view()
+    func = bv.add_function(0x1000)
+    x = func.add_var("var_8")
+    bad = HLIL.assign(HLIL.var(x), HLIL.const(2))
+    func.root = HLIL.block(HLIL.assign(HLIL.var(x), HLIL.const(1)), bad, HLIL.assign(HLIL.var(x), HLIL.const(3)))
+    original = adapter._Converter.statement
+
+    def statement(self, instr):
+        if instr is bad:
+            raise ModelError("cannot be modelled")
+        return original(self, instr)
+
+    monkeypatch.setattr(adapter._Converter, "statement", statement)
+    build = adapter.build_model(func)
+    var = build.model.table()["var_8"]
+    assert statements(build) == [Assign(var, Const(1)), Assign(var, Const(3))]
+    assert not build.truncated and any("1 statement(s) could not be modelled" in note for note in build.notes)
+    assert not any("too large" in note for note in build.notes)
 
 
 def test_too_many_variables(monkeypatch):
@@ -467,6 +493,41 @@ def test_load_signature_file_errors(tmp_path, monkeypatch):
         adapter.load_signature_file(str(big))
 
 
+@pytest.mark.parametrize("path", ["//server/share/x.h", r"\\server\share\x.h", r"\\?\C:\sigs.h", r"\\.\pipe\sigs"])
+def test_network_and_device_signature_paths_are_never_touched(monkeypatch, path):
+    touched = []
+
+    def refuse(*args, **kwargs):
+        touched.append(args)
+        raise AssertionError("the file system must not be touched")
+
+    monkeypatch.setattr(adapter.os, "stat", refuse)
+    monkeypatch.setattr(adapter.os, "open", refuse)
+    with pytest.raises(adapter.AdapterError, match="network and device paths"):
+        adapter.load_signature_file(path)
+    assert adapter.signature_file_version(f" {path} ") == (path, None, None)
+    assert touched == []
+
+
+def test_signature_paths_with_a_nul_character_are_refused():
+    with pytest.raises(adapter.AdapterError, match="NUL"):
+        adapter.load_signature_file("a\x00b")
+    assert adapter.signature_file_version("a\x00b") == ("a\x00b", None, None)
+
+
+def test_only_regular_files_are_read(tmp_path):
+    with pytest.raises(adapter.AdapterError, match="not a regular file"):
+        adapter.load_signature_file(str(tmp_path))
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are a POSIX feature")
+def test_a_fifo_is_refused_without_blocking(tmp_path):
+    fifo = tmp_path / "sigs.h"
+    os.mkfifo(fifo)
+    with pytest.raises(adapter.AdapterError, match="not a regular file"):
+        adapter.load_signature_file(str(fifo))  # opened without blocking, although no writer exists
+
+
 def test_signature_cache_is_bounded(tmp_path, monkeypatch):
     monkeypatch.setattr(adapter, "_SIGNATURE_CACHE_SIZE", 2)
     for index in range(4):
@@ -476,6 +537,44 @@ def test_signature_cache_is_bounded(tmp_path, monkeypatch):
     assert len(adapter._SIGNATURE_CACHE) == 2
     adapter.clear_signature_cache()
     assert adapter._SIGNATURE_CACHE == {}
+
+
+# ----------------------------------------------------------- recorded names
+
+
+def test_recorded_names_are_versioned_and_the_old_layout_is_still_read():
+    bv, func, mem, path = renamed_function()
+    adapter.process_function(func, adapter.RenameConfig(), apply=True)
+    stored = func.metadata[adapter.METADATA_KEY]
+    assert stored["version"] == adapter.RECORDS_VERSION == 1
+    assert stored["records"][adapter.variable_key(mem)] == ["rax_1", "mem", 0, "void*"]
+    assert adapter.recorded_names(func) == stored["records"]
+    # the unversioned layout of the first release is read (and reset) as before
+    func.metadata[adapter.METADATA_KEY] = dict(stored["records"])
+    assert adapter.recorded_names(func) == stored["records"]
+    outcome = adapter.reset_function(func)
+    assert sorted(outcome.restored) == [("mem", "rax_1"), ("str_etc_passwd", "var_18")]
+    assert adapter.METADATA_KEY not in func.metadata
+
+
+def test_newer_or_corrupt_recorded_names(monkeypatch):
+    bv, func, mem, path = renamed_function()
+    newer = {"version": 2, "records": {"anything": "new layout"}, "more": [1, 2, 3]}
+    func.metadata[adapter.METADATA_KEY] = newer
+    assert adapter.recorded_names(func) == {}
+    outcome = adapter.process_function(func, adapter.RenameConfig(), apply=True)
+    assert outcome.applied and func.metadata[adapter.METADATA_KEY] == newer  # renamed, but never overwritten
+    assert adapter.reset_function(func).restored == [] and func.metadata[adapter.METADATA_KEY] == newer
+    for corrupt in ({"version": 1, "records": "text"}, {"version": 1}, {"version": "1", "records": {}},
+                    {"version": True, "records": {}}, {"version": 0, "records": {}}):
+        func.metadata[adapter.METADATA_KEY] = corrupt
+        assert adapter.recorded_names(func) == {}
+    monkeypatch.setattr(adapter, "MAX_RECORDS", 5)
+    many = {f"1:{index}:0": ["a", "b", 0, ""] for index in range(adapter.MAX_RECORDS + 10)}
+    func.metadata[adapter.METADATA_KEY] = {"version": 1, "records": many}
+    assert len(adapter.recorded_names(func)) == 5
+    func.metadata[adapter.METADATA_KEY] = many
+    assert len(adapter.recorded_names(func)) == 5
 
 
 def test_config_engine():

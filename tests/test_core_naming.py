@@ -122,6 +122,18 @@ def test_unique_name_gives_up_after_max_tries():
     assert unique_name("a", lambda name: True, max_tries=0) is None
 
 
+def test_unique_name_can_start_at_a_later_suffix():
+    taken = {"hFile"}
+    assert unique_name("hFile", taken.__contains__) == "hFile_2"
+    assert unique_name("hFile", taken.__contains__, start=5) == "hFile_5"  # _2 to _4 are skipped unchecked
+    assert unique_name("hFile", (taken | {"hFile_5"}).__contains__, start=5) == "hFile_6"
+    assert unique_name("count", taken.__contains__, start=5) == "count"  # a free base needs no suffix
+    assert unique_name("a", lambda name: name != "a_6", max_tries=5, start=6) == "a_6"
+    assert unique_name("a", lambda name: True, max_tries=5, start=7) is None  # the limit does not move with start
+    looks_generated = lambda name: name == "var_9"  # noqa: E731
+    assert unique_name("var", {"var"}.__contains__, looks_generated, start=9) is None
+
+
 # ------------------------------------------------------------- words, slugs
 
 

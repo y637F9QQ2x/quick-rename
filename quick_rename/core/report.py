@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import List, Mapping, Optional, Sequence, Tuple
 
@@ -28,20 +29,32 @@ def _clean(text: object, limit: int = 200) -> str:
     return value if len(value) <= limit else value[: limit - 3] + "..."
 
 
+_BACKTICK_RUN = re.compile(r"`+")
+
+
 def _code(text: object) -> str:
-    """``text`` as an inline code span that is safe inside a table cell."""
+    """``text`` as an inline code span that is safe inside a table cell.
+
+    The fence is one backtick longer than the longest run of backticks in the
+    value (CommonMark), so no value can end the span early.
+    """
     value = _clean(text).replace("|", "\\|")
-    if "`" in value:
-        return "`` " + value + " ``"
-    return "`" + value + "`"
+    longest = max((len(run) for run in _BACKTICK_RUN.findall(value)), default=0)
+    if longest == 0:
+        return "`" + value + "`"
+    fence = "`" * (longest + 1)
+    return f"{fence} {value} {fence}"
 
 
 _MD_SPECIAL = "\\`*_{}[]<>()#+-.!|~"
 
 
-def _plain(text: object) -> str:
-    """``text`` with Markdown punctuation escaped."""
-    return "".join("\\" + ch if ch in _MD_SPECIAL else ch for ch in _clean(text))
+MAX_NOTE_LENGTH = 2000
+
+
+def _plain(text: object, limit: int = 200) -> str:
+    """``text`` with Markdown punctuation escaped (shortened to ``limit`` characters first)."""
+    return "".join("\\" + ch if ch in _MD_SPECIAL else ch for ch in _clean(text, limit))
 
 
 def _plural(count: int, word: str, plural: Optional[str] = None) -> str:
@@ -100,13 +113,16 @@ def render_markdown(
     rule_labels: Optional[Mapping[str, str]] = None,
     rule_settings: Optional[Mapping[str, str]] = None,
     address: Optional[int] = None,
+    notes: Sequence[str] = (),
+    footer: str = "",
 ) -> str:
     """A Markdown report.  ``applied`` is the number of renames written back (None for a preview);
     ``not_applied`` lists (old, new, reason) for renames that could not be written.
 
     ``rule_labels`` maps rule names to the titles shown, ``rule_settings`` rule
     names to the settings that turn them off (listed below the table);
-    ``address`` adds a link to the function.
+    ``address`` adds a link to the function.  ``notes`` (a Notes section) and
+    ``footer`` (a closing paragraph) are plain text: Markdown in them is escaped.
     """
     lines: List[str] = [f"# {_plain(title or 'Quick Rename: ' + result.function)}", ""]
     if address is not None:
@@ -143,6 +159,10 @@ def render_markdown(
         lines += ["## Rule errors", ""]
         lines += [f"- {_plain(error)}" for error in result.errors[:MAX_DETAIL_ROWS]]
         lines.append("")
+    if notes:
+        lines += ["## Notes", ""] + [f"- {_plain(note, MAX_NOTE_LENGTH)}" for note in notes] + [""]
+    if footer:
+        lines += [_plain(footer, MAX_NOTE_LENGTH), ""]
     return "\n".join(lines)
 
 

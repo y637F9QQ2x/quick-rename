@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from quick_rename.core import report
 from quick_rename.core.engine import Rename, RenameResult, Skip
 from quick_rename.core.report import (
@@ -52,6 +54,23 @@ def test_markdown_edge_cases(monkeypatch):
     monkeypatch.setattr(report, "MAX_DETAIL_ROWS", 0)
     capped = render_markdown(sample(skipped=(Skip("r", "v", "w", "x"),) * 3))
     assert "| ... | 1 more | |" in capped and "| ... | 3 more | | |" in capped
+
+
+def test_code_spans_cannot_be_closed_early():
+    value = report._code("a``[x](https://e)``b")
+    assert value.startswith("``` ") and value.endswith(" ```") and "```" not in value[3:-3]
+    assert report._code("plain") == "`plain`" and report._code("a`b") == "`` a`b ``"
+    assert report._code("x```y") == "```` x```y ````" and report._code("a|b") == "`a\\|b`"
+
+
+def test_markdown_notes_and_footer_are_escaped():
+    text = render_markdown(sample(), notes=["[x](https://e) <img src=y>", "plain note"], footer="see [x](https://e) now")
+    assert "## Notes" in text and "- plain note" in text
+    assert "[x](" not in text and re.search(r"(?<!\\)<img", text) is None
+    assert "- \\[x\\]\\(https://e\\) \\<img src=y\\>" in text and text.rstrip().endswith("see \\[x\\]\\(https://e\\) now")
+    assert "## Notes" not in render_markdown(sample())
+    long_note = "n" * 1500
+    assert long_note in render_markdown(sample(), notes=[long_note])  # notes are not cut at the table cell limit
 
 
 def test_text_report():

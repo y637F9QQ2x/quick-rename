@@ -59,7 +59,7 @@ def test_metadata_version_and_api(manifest):
 
 def test_version(manifest):
     assert VERSION_RE.fullmatch(manifest["version"])
-    assert manifest["version"] == "1.0.0" == __version__
+    assert manifest["version"] == "1.0.1" == __version__
 
 
 def test_types(manifest):
@@ -74,6 +74,7 @@ def test_platforms_and_install_instructions(manifest):
     instructions = manifest["installinstructions"]
     assert sorted(instructions) == PLATFORMS
     assert all(isinstance(text, str) and text.strip() for text in instructions.values())
+    assert all(text == "Install via the Extension Manager (Plugins > Manage Extensions)." for text in instructions.values())
 
 
 def test_name(manifest):
@@ -86,7 +87,27 @@ def test_name(manifest):
 def test_descriptions(manifest):
     description = manifest["description"]
     assert 0 < len(description) <= 50 and "\n" not in description and description.strip() == description
-    assert manifest["longdescription"] == ""  # the Extension Manager then shows README.md
+
+
+def test_long_description_is_shown_instead_of_the_readme(manifest):
+    """100+ characters of Markdown: the Extension Manager shows them instead of README.md, whose relative
+    [LICENSE](LICENSE) link would not resolve there."""
+    from quick_rename import plugin
+    from quick_rename.core.builtin_signatures import BUILTIN_SIGNATURES
+
+    long = manifest["longdescription"]
+    assert 100 <= len(long) < 4000 and long == long.strip() and "\r" not in long
+    assert "## Features" in long and "## Usage" in long and long.index("## Features") < long.index("## Usage")
+    assert "Plugins > Quick Rename" in long and "`quick_rename.*`" in long
+    for _, name, _, _, _ in plugin.COMMANDS:
+        assert name.split("\\")[-1] in long, name
+    assert f"built-in list of {len(BUILTIN_SIGNATURES)} " in long
+    assert len(plugin.RULE_SETTINGS) == 9 and "Nine rules, each with its own setting" in long
+    assert "](LICENSE)" not in long and "Kazuma Matsumoto" not in long
+    # prior art is credited humbly, without claims of superiority
+    assert "Hex-Rays" in long and "not affiliated with or endorsed by Hex-Rays SA or Vector 35 Inc." in long
+    for claim in ("first", "only tool", "best", "better", "faster", "superior"):
+        assert not re.search(r"\b" + claim + r"\b", long.lower()), claim
 
 
 def test_license(manifest):
@@ -133,6 +154,34 @@ def test_pytest_configuration():
     assert "[tool.pytest.ini_options]" in text
     assert 'testpaths = ["tests"]' in text
     assert 'addopts = "--import-mode=importlib -q"' in text
+    assert "fail_under = 90" in text and 'include = ["quick_rename/core/*"]' in text and "branch = true" in text
+
+
+def test_gitattributes_keep_lf_line_endings():
+    assert _read(".gitattributes") == "* text=auto eol=lf\n"
+
+
+def test_ci_runs_the_full_matrix_with_coverage():
+    ci = _read(os.path.join(".github", "workflows", "ci.yml"))
+    for needle in ("ubuntu-latest", "windows-latest", "macos-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
+                   "fail-fast: false", "coverage run", "coverage report"):
+        assert needle in ci, needle
+    release = _read(os.path.join(".github", "workflows", "release.yml"))
+    assert "Vector35/plugin_actions@v1" in release and "workflow_dispatch" in release
+
+
+ATTRIBUTION_PHRASES = ("clau" + "de", "anthro" + "pic", "co-authored" + "-by", "generated " + "with")
+"""Spelled in pieces so that this file does not contain them."""
+
+
+def test_readme_has_no_ai_attribution_and_no_byline():
+    readme = _read("README.md")
+    lowered = readme.lower()
+    assert not [phrase for phrase in ATTRIBUTION_PHRASES if phrase in lowered]
+    assert "by kazuma matsumoto" not in lowered and "author:" not in lowered and "created by" not in lowered
+    # the name belongs in LICENSE and the author metadata only; the README ends with the plain license line
+    assert "Kazuma Matsumoto" not in readme
+    assert readme.endswith("\n## License\n\nMIT, see [LICENSE](LICENSE).\n")
 
 
 def test_readme_mentions_every_command_and_setting():

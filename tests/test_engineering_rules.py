@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import sys
 
 import pytest
@@ -92,29 +93,49 @@ def test_entry_point_matches_the_required_shape():
     assert first.module == "quick_rename.plugin" and [(a.name, a.asname) for a in first.names] == [("register", "_r")]
     call = handler.body[1]
     assert isinstance(call, ast.Expr) and isinstance(call.value, ast.Call) and call.value.func.id == "_r"
-    assert handler.handlers[0].type.id == "ImportError"
+    (except_handler,) = handler.handlers
+    assert isinstance(except_handler.type, ast.Name) and except_handler.type.id == "ImportError"
+    # only a missing Binary Ninja is ignored: the handler binds the error and re-raises anything else
+    assert except_handler.name
+    (check,) = except_handler.body
+    assert isinstance(check, ast.If)
+    assert [node for node in check.body if isinstance(node, ast.Raise) and node.exc is None]
 
 
 DANGEROUS_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
 DANGEROUS_MODULES = {
-    "subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "requests",
-    "pickle", "marshal", "shelve", "ctypes", "multiprocessing", "webbrowser",
+    "subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "xmlrpc", "requests",
+    "pickle", "marshal", "shelve", "ctypes", "multiprocessing", "webbrowser", "asyncio",
 }
-DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execl", "startfile", "fork"}
+DANGEROUS_OS = {"system", "popen", "startfile", "fork", "remove", "unlink"}
+"""Plus every os.spawn* and os.exec* function."""
+
+
+def _dangerous_os_name(name: str) -> bool:
+    return name in DANGEROUS_OS or name.startswith(("spawn", "exec"))
+
+
+def test_the_os_check_knows_the_dangerous_names():
+    for name in ("system", "popen", "spawnv", "spawnlpe", "execv", "execvpe", "startfile", "fork", "remove", "unlink"):
+        assert _dangerous_os_name(name), name
+    for name in ("open", "fstat", "fdopen", "close", "stat", "path"):
+        assert not _dangerous_os_name(name), name
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
 def test_no_dynamic_code_processes_or_network(path):
     tree = _tree(path)
-    for level, module, _ in _imports(tree):
+    for level, module, names in _imports(tree):
         assert level or module.split(".")[0] not in DANGEROUS_MODULES, f"{_rel(path)} imports {module}"
+        if not level and module == "os":
+            assert not [name for name in names if _dangerous_os_name(name)], f"{_rel(path)} imports {names} from os"
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name):
                 assert func.id not in DANGEROUS_CALLS, f"{_rel(path)}:{node.lineno} calls {func.id}"
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os":
-                assert func.attr not in DANGEROUS_OS, f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
+                assert not _dangerous_os_name(func.attr), f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
@@ -134,6 +155,50 @@ def test_core_has_no_mutable_module_state(path):
             raise AssertionError(f"{_rel(path)}:{node.lineno} uses global")
     for node in ast.walk(tree):
         assert not isinstance(node, ast.Global), f"{_rel(path)}:{node.lineno} uses global"
+
+
+FILE_IO_MODULES = {"os", "io", "pathlib", "shutil", "tempfile", "glob", "fileinput", "mmap", "zipfile", "tarfile"}
+FILE_IO_CALLS = {"open"}
+
+
+@pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
+def test_core_does_no_file_io(path):
+    """Reading and writing files belongs to bn_adapter.py and plugin.py; the core works on values only."""
+    tree = _tree(path)
+    for level, module, _ in _imports(tree):
+        assert level or module.split(".")[0] not in FILE_IO_MODULES, f"{_rel(path)} imports {module}"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id not in FILE_IO_CALLS, f"{_rel(path)}:{node.lineno} calls {node.func.id}"
+
+
+def _shipped_text_files() -> list:
+    skipped_dirs = {".git", "__pycache__", ".pytest_cache", "htmlcov", "dist", ".venv"}
+    found = []
+    for directory, subdirectories, files in os.walk(ROOT):
+        subdirectories[:] = sorted(name for name in subdirectories if name not in skipped_dirs)
+        for name in sorted(files):
+            if name == ".coverage" or name.endswith((".pyc", ".bndb")):
+                continue
+            found.append(os.path.join(directory, name))
+    return found
+
+
+# spelled in pieces so that this file does not match itself
+PERSONAL_PATH_PATTERNS = (
+    r"[A-Za-z]:[\\/]+(?:" + "Us" + "ers|" + "To" + "ols)[\\/]",
+    r"/(?:" + "ho" + "me|" + "Us" + "ers)/[A-Za-z0-9_.-]+/",
+    r"App" + r"Data[\\/]",
+)
+
+
+@pytest.mark.parametrize("path", _shipped_text_files(), ids=_rel)
+def test_no_personal_or_machine_paths_are_shipped(path):
+    with open(path, "rb") as handle:
+        text = handle.read().decode("utf-8", errors="replace")
+    for pattern in PERSONAL_PATH_PATTERNS:
+        match = re.search(pattern, text)
+        assert match is None, f"{_rel(path)} contains the machine path {match.group(0)!r}"
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES + TEST_FILES, ids=_rel)

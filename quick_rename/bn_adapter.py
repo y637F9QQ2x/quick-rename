@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import math
 import os
 import re
+import stat
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
@@ -34,7 +36,7 @@ from .core.detector import (
     is_auto_function_name,
     is_auto_name,
 )
-from .core.engine import MAX_PASSES, RenameEngine, RenameResult
+from .core.engine import MAX_PASSES, Rename, RenameEngine, RenameResult
 from .core.errors import ModelError, QuickRenameError
 from .core.models import (
     MAX_ARGS,
@@ -72,16 +74,18 @@ from .core.signatures import (
 )
 
 __all__ = [
-    "AUTO_RUN_KEY",
     "AdapterError",
     "AnalysisSkippedError",
     "ApplyOutcome",
     "FunctionOutcome",
+    "LEGACY_AUTO_RUN_KEY",
     "LOGGER_NAME",
     "METADATA_KEY",
     "ModelBuild",
     "RenameConfig",
     "ResetOutcome",
+    "STATE_KEY",
+    "STATE_VERSION",
     "apply_renames",
     "auto_run_done",
     "build_model",
@@ -103,9 +107,16 @@ __all__ = [
 
 LOGGER_NAME = "QuickRename"
 METADATA_KEY = "quick_rename.names"
-"""Function metadata: variable key to [name before, name given, was a user variable (0/1), type text]."""
-AUTO_RUN_KEY = "quick_rename.autoRan"
-"""View metadata: 1 once Rename After Initial Analysis ran for the file (saved with its database)."""
+"""Function metadata: ``{"version": 1, "records": {variable key: [name before, name given, was a user
+variable (0/1), type text]}}`` (the first release stored the records dict itself)."""
+RECORDS_VERSION = 1
+STATE_KEY = "quick_rename.state"
+"""View metadata (saved with the database): ``{"version": 1, "autoRan": true}`` once Rename After Initial
+Analysis ran for the file."""
+STATE_VERSION = 1
+LEGACY_AUTO_RUN_KEY = "quick_rename.autoRan"
+"""View metadata of the first release: 1 once Rename After Initial Analysis ran.  It is read when
+:data:`STATE_KEY` is absent and moved to :data:`STATE_KEY` the next time the mark changes."""
 
 NODE_BUDGET = 500_000
 """Most model nodes built for one function; larger functions are truncated."""
@@ -275,13 +286,28 @@ def _all_vars(func: Any) -> List[Any]:
     return found
 
 
-def recorded_names(func: Any) -> Dict[str, List[Any]]:
-    """The names Quick Rename gave in ``func``: variable key to [before, given, was user (0/1), type]."""
+def _read_records(func: Any) -> Tuple[Dict[str, List[Any]], bool]:
+    """The records of :func:`recorded_names` and whether they may be written back.
+
+    Records of a newer layout (a version above :data:`RECORDS_VERSION`) are
+    neither read nor overwritten; missing or corrupt records read as none.
+    """
     raw = _safe(lambda: func.query_metadata(METADATA_KEY))
     if not isinstance(raw, dict):
-        return {}
+        return {}, True
+    if "version" in raw:
+        version = raw.get("version")
+        if isinstance(version, bool) or not isinstance(version, int):
+            return {}, True
+        if version > RECORDS_VERSION:
+            return {}, False
+        entries = raw.get("records") if version == RECORDS_VERSION else None
+        if not isinstance(entries, dict):
+            return {}, True
+    else:
+        entries = raw  # the first release: the records themselves
     records: Dict[str, List[Any]] = {}
-    for key, value in list(raw.items())[:MAX_RECORDS]:
+    for key, value in itertools.islice(entries.items(), MAX_RECORDS):
         if (
             isinstance(key, str)
             and isinstance(value, (list, tuple))
@@ -291,12 +317,18 @@ def recorded_names(func: Any) -> Dict[str, List[Any]]:
             and value[1]
         ):
             records[key] = [value[0], value[1], 1 if value[2] else 0, str(value[3] or "")]
-    return records
+    return records, True
+
+
+def recorded_names(func: Any) -> Dict[str, List[Any]]:
+    """The names Quick Rename gave in ``func``: variable key to [before, given, was user (0/1), type]."""
+    return _read_records(func)[0]
 
 
 def _store_records(func: Any, records: Mapping[str, List[Any]]) -> None:
     if records:
-        _safe(lambda: func.store_metadata(METADATA_KEY, {key: list(value) for key, value in records.items()}))
+        stored = {"version": RECORDS_VERSION, "records": {key: list(value) for key, value in records.items()}}
+        _safe(lambda: func.store_metadata(METADATA_KEY, stored))
     else:
         _safe(lambda: func.remove_metadata(METADATA_KEY))
 
@@ -393,9 +425,11 @@ class _Converter:
         self._parameters_read = False
         self.stmts: List[Node] = []
         self.nodes = 0
-        self.truncated = False
+        self.truncated = False  # a budget (nodes, statements, variables) stopped the conversion
         self.unreadable = 0
         self.shared_names = 0
+        self.too_deep = 0  # subexpressions nested deeper than EXPR_DEPTH_LIMIT, each an opaque constant
+        self.dropped = 0  # statements that could not be modelled and were skipped
 
     # ------------------------------------------------------------ variables
 
@@ -553,8 +587,8 @@ class _Converter:
     def _guarded(self, build: Callable[[], Optional[Node]]) -> Optional[Node]:
         try:
             return build()
-        except ModelError:
-            self.truncated = True
+        except ModelError:  # the problem is local to this statement: the others are still converted
+            self.dropped += 1
             return None
 
     def statement(self, instr: Any) -> Optional[Node]:
@@ -590,8 +624,11 @@ class _Converter:
 
     def expr(self, instr: Any, depth: int) -> Node:
         self.nodes += 1
-        if self.nodes > self.node_budget or depth > EXPR_DEPTH_LIMIT:
+        if self.nodes > self.node_budget:
             self.truncated = True
+            return Const(0)
+        if depth > EXPR_DEPTH_LIMIT:  # only this subexpression is left out
+            self.too_deep += 1
             return Const(0)
         if instr is None:
             return Const(0)
@@ -974,6 +1011,10 @@ def build_model(
     notes = []
     if converter.truncated:
         notes.append("the function is too large; only part of it was analysed")
+    if converter.too_deep:
+        notes.append(f"{converter.too_deep} expression(s) nested more than {EXPR_DEPTH_LIMIT} levels deep were not analysed")
+    if converter.dropped:
+        notes.append(f"{converter.dropped} statement(s) could not be modelled and were skipped")
     if converter.unreadable:
         notes.append(f"{converter.unreadable} expression(s) could not be read")
     if converter.shared_names:
@@ -1016,13 +1057,17 @@ def apply_renames(
     """Write the renames of ``result`` (those of the variables in ``only``, when given) as user variable names.
 
     A rename is not written when its variable no longer exists, was renamed in
-    the meantime, has no type, or when the new name is already in use.  Every
-    name written is recorded in the function's metadata (:data:`METADATA_KEY`).
+    the meantime, has no type, or when the new name is already in use.  The
+    renames are written in dependency order: a name another rename of the batch
+    frees (``rax_1`` -> ``hFile`` while ``hFile`` -> ``hThing``) is taken once it
+    is free.  Every name written is recorded in the function's metadata
+    (:data:`METADATA_KEY`).
     """
     outcome = ApplyOutcome()
     names = {_safe_str(lambda: bn_var.name) for bn_var in _all_vars(func)}
-    records = recorded_names(func)
+    records, writable = _read_records(func)
     recorded_any = False
+    pending: List[Tuple[Rename, Any, Any]] = []
     for rename in result.renames:
         if only is not None and rename.old not in only:
             continue
@@ -1033,31 +1078,47 @@ def apply_renames(
         if _safe_str(lambda: bn_var.name) != rename.old:
             outcome.failed.append((rename.old, rename.new, "the variable was renamed in the meantime"))
             continue
-        if rename.new in names:
-            outcome.failed.append((rename.old, rename.new, "the name is already in use"))
-            continue
         var_type = _safe(lambda: bn_var.type)
         if var_type is None:
             outcome.failed.append((rename.old, rename.new, "the variable has no type"))
             continue
-        was_user = _safe(lambda: bool(func.is_var_user_defined(bn_var)), False)
-        try:
-            func.create_user_var(bn_var, var_type, rename.new)
-        except Exception as exc:
-            outcome.failed.append((rename.old, rename.new, f"Binary Ninja rejected the name: {exc}"[:200]))
-            continue
-        names.discard(rename.old)
-        names.add(rename.new)
-        outcome.applied.append((rename.old, rename.new))
-        key = variable_key(bn_var)
-        if key is not None:
-            previous = records.get(key)
-            if previous is not None and previous[1] == rename.old:
-                records[key] = [previous[0], rename.new, previous[2], previous[3]]
-            else:
-                records[key] = [rename.old, rename.new, 1 if was_user else 0, _safe_str(lambda: str(var_type))]
-            recorded_any = True
-    if recorded_any:
+        pending.append((rename, bn_var, var_type))
+    progress = True
+    while pending and progress:
+        progress = False
+        holders = {rename.old for rename, _, _ in pending}
+        waiting: List[Tuple[Rename, Any, Any]] = []
+        for item in pending:
+            rename, bn_var, var_type = item
+            if rename.new in names:
+                if rename.new in holders:
+                    waiting.append(item)  # another rename of this batch frees the name
+                else:
+                    outcome.failed.append((rename.old, rename.new, "the name is already in use"))
+                    progress = True
+                continue
+            progress = True
+            was_user = _safe(lambda: bool(func.is_var_user_defined(bn_var)), False)
+            try:
+                func.create_user_var(bn_var, var_type, rename.new)
+            except Exception as exc:
+                outcome.failed.append((rename.old, rename.new, f"Binary Ninja rejected the name: {exc}"[:200]))
+                continue
+            names.discard(rename.old)
+            names.add(rename.new)
+            outcome.applied.append((rename.old, rename.new))
+            key = variable_key(bn_var)
+            if key is not None:
+                previous = records.get(key)
+                if previous is not None and previous[1] == rename.old:
+                    records[key] = [previous[0], rename.new, previous[2], previous[3]]
+                else:
+                    records[key] = [rename.old, rename.new, 1 if was_user else 0, _safe_str(lambda: str(var_type))]
+                recorded_any = True
+        pending = waiting
+    for rename, _, _ in pending:  # names the renames would only swap among themselves
+        outcome.failed.append((rename.old, rename.new, "the name is already in use"))
+    if recorded_any and writable:
         _store_records(func, records)
     return outcome
 
@@ -1168,23 +1229,65 @@ _SIGNATURE_LOCK = threading.Lock()
 _SIGNATURE_CACHE_SIZE = 8
 
 
+_NETWORK_PATH = "network and device paths are not read; copy the signature file to a local disk"
+
+
+def _signature_path(path: str) -> str:
+    """The absolute path of a signature file, before anything touches the file system.
+
+    The path may come from a database (resource-scope settings), so paths that
+    reach other machines or devices are refused: UNC paths (``\\\\server\\share``,
+    ``//server/share``; opening them would authenticate to that server), the
+    ``\\\\?\\`` and ``\\\\.\\`` namespaces and Windows device names (``CON``
+    becomes ``\\\\.\\CON``).  Raises :class:`AdapterError` for those and for a
+    path containing a NUL character.
+    """
+    text = path.strip()
+    if "\x00" in text:
+        raise AdapterError("the signature file path contains a NUL character")
+    if text.startswith(("\\\\", "//")):
+        raise AdapterError(_NETWORK_PATH)
+    resolved = os.path.abspath(os.path.expanduser(text))
+    if resolved.startswith(("\\\\", "//")):
+        raise AdapterError(_NETWORK_PATH)
+    return resolved
+
+
 def load_signature_file(path: str, base: SignatureDB = BUILTIN_SIGNATURES) -> Tuple[SignatureDB, ParseResult]:
     """``base`` with the prototypes of the file at ``path`` on top, and the parse result.
 
     Raises ``OSError`` when the file cannot be read and :class:`AdapterError`
-    when it is too large.  Results are cached until the file changes.
+    when it is too large, not a regular file (a directory, a FIFO, a device) or
+    a path that is not read (see :func:`_signature_path`).  The file is opened
+    without blocking and checked through the open handle.  Results are cached
+    until the file changes.
     """
-    resolved = os.path.abspath(os.path.expanduser(path.strip()))
-    status = os.stat(resolved)
-    if status.st_size > MAX_SIGNATURE_FILE_BYTES:
-        raise AdapterError(f"{resolved} is larger than {MAX_SIGNATURE_FILE_BYTES // (1024 * 1024)} MiB")
-    key = (status.st_mtime_ns, status.st_size)
-    with _SIGNATURE_LOCK:
-        cached = _SIGNATURE_CACHE.get(resolved)
-        if cached is not None and cached[0] == key and cached[1].parent is base:
-            return cached[1], cached[2]
-    with open(resolved, "rb") as handle:
-        data = handle.read(MAX_SIGNATURE_FILE_BYTES + 1)
+    resolved = _signature_path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(resolved, flags)
+    except OSError:
+        if os.path.isdir(resolved):  # Windows refuses to open a directory
+            raise AdapterError(f"{resolved} is not a regular file") from None
+        raise
+    try:
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode):
+            raise AdapterError(f"{resolved} is not a regular file")
+        if status.st_size > MAX_SIGNATURE_FILE_BYTES:
+            raise AdapterError(f"{resolved} is larger than {MAX_SIGNATURE_FILE_BYTES // (1024 * 1024)} MiB")
+        key = (status.st_mtime_ns, status.st_size)
+        with _SIGNATURE_LOCK:
+            cached = _SIGNATURE_CACHE.get(resolved)
+            if cached is not None and cached[0] == key and cached[1].parent is base:
+                return cached[1], cached[2]
+        handle = os.fdopen(fd, "rb")
+        fd = -1  # closed with the handle
+        with handle:
+            data = handle.read(MAX_SIGNATURE_FILE_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if len(data) > MAX_SIGNATURE_FILE_BYTES:
         raise AdapterError(f"{resolved} is larger than {MAX_SIGNATURE_FILE_BYTES // (1024 * 1024)} MiB")
     result = parse_signatures(data)
@@ -1196,31 +1299,85 @@ def load_signature_file(path: str, base: SignatureDB = BUILTIN_SIGNATURES) -> Tu
     return database, result
 
 
+def _query_view(bv: Any, key: str) -> Tuple[bool, Any]:
+    """``(found, value)`` of ``bv``'s metadata ``key``; never raises."""
+    try:
+        return True, bv.query_metadata(key)
+    except Exception:  # KeyError when it is not stored, AttributeError without a metadata API
+        return False, None
+
+
+def _view_state(bv: Any) -> Tuple[Dict[str, Any], bool]:
+    """The view's state (the well-typed fields this version knows) and whether it may be written back.
+
+    :data:`STATE_KEY` is read when present: version :data:`STATE_VERSION` as it
+    is, a newer version only for the fields this version knows (it is never
+    overwritten), anything else (corrupt data) as empty.  Without it, the mark
+    the first release stored under :data:`LEGACY_AUTO_RUN_KEY` is carried over, so
+    upgrading never forgets that a file was renamed automatically.
+    """
+    found, raw = _query_view(bv, STATE_KEY)
+    if found:
+        if not isinstance(raw, dict):
+            return {}, True
+        version = raw.get("version")
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+            return {}, True
+        state: Dict[str, Any] = {}
+        auto_ran = raw.get("autoRan")
+        if isinstance(auto_ran, (bool, int)):
+            state["autoRan"] = bool(auto_ran)
+        return state, version <= STATE_VERSION
+    found, legacy = _query_view(bv, LEGACY_AUTO_RUN_KEY)
+    if found:
+        return {"autoRan": _safe(lambda: bool(legacy), False)}, True
+    return {}, True
+
+
 def auto_run_done(bv: Any) -> bool:
     """True when Rename After Initial Analysis already ran for ``bv`` (its database remembers it)."""
     try:
-        return bool(bv.query_metadata(AUTO_RUN_KEY))
-    except Exception:  # KeyError when it never ran
+        return bool(_view_state(bv)[0].get("autoRan", False))
+    except Exception:
         return False
 
 
 def mark_auto_run(bv: Any) -> bool:
-    """Remember in ``bv``'s metadata that Rename After Initial Analysis ran; False when that failed."""
+    """Remember in ``bv``'s metadata that Rename After Initial Analysis ran; False when that failed.
+
+    The mark is written to :data:`STATE_KEY`; the key of the first release is
+    removed only after that write succeeded.  The state of a newer version of
+    Quick Rename is never overwritten (False).
+    """
     try:
-        bv.store_metadata(AUTO_RUN_KEY, 1)
+        if not _view_state(bv)[1]:
+            return False
+        bv.store_metadata(STATE_KEY, {"version": STATE_VERSION, "autoRan": True})
     except Exception:
         return False
+    _safe(lambda: bv.remove_metadata(LEGACY_AUTO_RUN_KEY))
     return auto_run_done(bv)
 
 
 def clear_auto_run(bv: Any) -> None:
-    """Forget that Rename After Initial Analysis ran for ``bv``."""
-    _safe(lambda: bv.remove_metadata(AUTO_RUN_KEY))
+    """Forget that Rename After Initial Analysis ran for ``bv`` (also the mark of the first release).
+
+    The state of a newer version of Quick Rename is left as it is.
+    """
+    if _view_state(bv)[1]:
+        _safe(lambda: bv.remove_metadata(STATE_KEY))
+        _safe(lambda: bv.remove_metadata(LEGACY_AUTO_RUN_KEY))
 
 
 def signature_file_version(path: str) -> Tuple[str, Optional[int], Optional[int]]:
-    """(absolute path, modification time in ns, size) of a signature file; None for what cannot be read."""
-    resolved = os.path.abspath(os.path.expanduser(path.strip()))
+    """(absolute path, modification time in ns, size) of a signature file; None for what cannot be read.
+
+    Never raises; a path :func:`load_signature_file` refuses is not looked at.
+    """
+    try:
+        resolved = _signature_path(path)
+    except AdapterError:
+        return path.strip(), None, None
     try:
         status = os.stat(resolved)
     except (OSError, ValueError):

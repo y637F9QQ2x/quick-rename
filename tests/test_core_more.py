@@ -333,12 +333,35 @@ def test_new_builtin_prototypes():
         "swprintf": ("wcs", "maxlen", "format"),
         "dlvsym": ("handle", "symbol", "version"),
         "MmGetSystemRoutineAddress": ("SystemRoutineName",),
-        "LdrGetProcedureAddress": ("DllHandle", "ProcedureName", "ProcedureNumber", "ProcedureAddress"),
+        # undocumented: named after the documented GetProcAddress (hModule, lpProcName) and plain words
+        "LdrGetProcedureAddress": ("hModule", "lpProcName", "Ordinal", "lpProcAddress"),
         "RtlCreateUnicodeString": ("DestinationString", "SourceString"),
         "StringCchPrintfExW": ("pszDest", "cchDest", "ppszDestEnd", "pcchRemaining", "dwFlags", "pszFormat"),
         "GetProcAddressForCaller": ("hModule", "lpProcName", "Caller"),
     }.items():
         assert BUILTIN_SIGNATURES.get(name).param_names == params, name
+
+
+def test_builtin_list_holds_interface_facts_only():
+    """No header-file or documentation markup (SAL annotations, calling-convention macros, notices) is in the list."""
+    from quick_rename.core.builtin_signatures import BUILTIN_PROTOTYPES
+
+    for marker in ("_In_", "_Out_", "_Inout_", "[in]", "[out]", "WINAPI", "NTAPI", "NTSYSAPI", "__kernel_entry",
+                   "__declspec", "__attribute__", "restrict", "copyright", "(c)", "license"):
+        assert marker.lower() not in BUILTIN_PROTOTYPES.lower(), marker
+    comments = [line for line in BUILTIN_PROTOTYPES.splitlines() if line.startswith("/*")]
+    assert comments and all(len(line) < 90 for line in comments)  # only the plugin's own section headings
+
+
+def test_undocumented_loader_functions_name_arguments_like_getprocaddress():
+    module, name, address = Var("var_40", True), Var("var_48", True), Var("rcx_1", True)
+    call = Call("LdrGetProcedureAddress", [module, AddrOf(name), Const(0), AddrOf(address)])
+    mapping = RenameEngine(default_rules()).run(FuncModel("f", (), (call,), (module, name, address), "x86_64")).mapping
+    assert mapping == {"var_40": "hModule", "var_48": "ProcName", "rcx_1": "ProcAddress"}
+    documented = BUILTIN_SIGNATURES.get("GetProcAddress").param_names
+    assert documented == ("hModule", "lpProcName")
+    assert BUILTIN_SIGNATURES.get("GetProcAddressForCaller").param_names[:2] == documented
+    assert BUILTIN_SIGNATURES.get("LdrGetProcedureAddress").param_names[:2] == documented
 
 
 # ------------------------------------------------------------------- reader

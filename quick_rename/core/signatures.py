@@ -50,6 +50,8 @@ MAX_NESTING = 32
 MAX_DECL_LENGTH = 1024
 MAX_ERRORS = 100
 MAX_LAYERS = 16
+MAX_STRING_LITERAL = 4096
+"""Characters (or escape sequences) a string literal may hold; a longer one counts as unterminated."""
 _MAX_RETURN_NAME = 64
 
 _QUALIFIED = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*(?:::[A-Za-z_$][A-Za-z0-9_$]*)*\Z", re.ASCII)
@@ -310,7 +312,7 @@ class SignatureDB:
 # ----------------------------------------------------------------- tokenizer
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Token:
     kind: str  # ident, number, string, punct, error
     value: str
@@ -318,6 +320,10 @@ class _Token:
     column: int
 
 
+# A string literal holds at most MAX_STRING_LITERAL elements, so no single match scans more than about
+# 8 KiB.  An unterminated (or longer) literal is consumed by "badstring" over exactly the region the
+# failed "string" scan covered, backslash-newline continuations included, so every character is scanned
+# a bounded number of times.
 _TOKEN = re.compile(
     r"""
      (?P<ws>[ \t\f\v\r]+)
@@ -327,16 +333,22 @@ _TOKEN = re.compile(
     |(?P<bopen>/\*)
     |(?P<ident>[A-Za-z_$][A-Za-z0-9_$]*)
     |(?P<number>[0-9][A-Za-z0-9_.']*)
-    |(?P<string>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')
-    |(?P<badstring>["'][^\n]*)
-    |(?P<punct>\.\.\.|->|::|<<|>>|&&|[()\[\]{},;*&:<>=~!+\-/%^|?.\#])
-    """,
+    |(?P<string>"(?:[^"\\\n]|\\.){0,%(limit)d}"|'(?:[^'\\\n]|\\.){0,%(limit)d}')
+    |(?P<badstring>"(?:[^"\\\n]|\\.){0,%(limit)d}\\?|'(?:[^'\\\n]|\\.){0,%(limit)d}\\?)
+    |(?P<punct>\.\.\.|->|::|<<|>>|&&|[()\[\]{},;*&:<>=~!+\-/%%^|?.\#])
+    """
+    % {"limit": MAX_STRING_LITERAL},
     re.VERBOSE | re.DOTALL | re.ASCII,
 )
 
 
-def _tokenize(text: str) -> Tuple[List[_Token], List[_Token]]:
-    """Tokens of ``text`` and the error tokens among them (comments and preprocessor lines dropped)."""
+def _tokenize(text: str, *, lenient: bool = False) -> Tuple[List[_Token], List[_Token], Optional[int]]:
+    """Tokens of ``text``, the error tokens among them and the line where reading stopped early.
+
+    Comments and preprocessor lines are dropped.  More than :data:`MAX_TOKENS`
+    tokens raise :class:`ParseError`; with ``lenient`` the tokens read so far
+    are returned instead, with the line where reading stopped (otherwise None).
+    """
     tokens: List[_Token] = []
     errors: List[_Token] = []
     line = 1
@@ -346,7 +358,9 @@ def _tokenize(text: str) -> Tuple[List[_Token], List[_Token]]:
     line_has_token = False
     while position < length:
         if len(tokens) > MAX_TOKENS:
-            raise ParseError(f"more than {MAX_TOKENS} tokens", line=line)
+            if not lenient:
+                raise ParseError(f"more than {MAX_TOKENS} tokens", line=line)
+            return tokens, errors, line
         column = position - line_start + 1
         match = _TOKEN.match(text, position)
         if match is None:
@@ -378,6 +392,9 @@ def _tokenize(text: str) -> Tuple[List[_Token], List[_Token]]:
             tokens.append(token)
             errors.append(token)
             line_has_token = True
+            if "\n" in value:  # backslash-newline continuations inside the literal
+                line += value.count("\n")
+                line_start = position + value.rfind("\n") + 1
         elif kind == "punct" and value == "#" and not line_has_token:
             # preprocessor directive: skip to the end of the line, honouring continuations
             scan = end
@@ -410,7 +427,7 @@ def _tokenize(text: str) -> Tuple[List[_Token], List[_Token]]:
             tokens.append(token)
             line_has_token = True
         position = end
-    return tokens, errors
+    return tokens, errors, None
 
 
 # -------------------------------------------------------------------- parser
@@ -798,8 +815,12 @@ def _parse_statement(tokens: List[_Token]) -> Optional[Signature]:
         raise _StatementError(str(exc), name_token) from None
 
 
-def _statements(tokens: List[_Token]) -> Iterator[Tuple[List[_Token], Optional[_Token]]]:
-    """Split tokens at ``;`` and at ``{`` (bodies are skipped); yields (tokens, overflow token)."""
+def _statements(tokens: List[_Token], *, complete_only: bool = False) -> Iterator[Tuple[List[_Token], Optional[_Token]]]:
+    """Split tokens at ``;`` and at ``{`` (bodies are skipped); yields (tokens, overflow token).
+
+    With ``complete_only`` a last statement that no ``;``, ``{`` or ``}`` ends is
+    not yielded (the tokens were cut off in the middle of it).
+    """
     current: List[_Token] = []
     overflow: Optional[_Token] = None
     body_depth = 0
@@ -832,7 +853,7 @@ def _statements(tokens: List[_Token]) -> Iterator[Tuple[List[_Token], Optional[_
             overflow = overflow or token
             continue
         current.append(token)
-    if current or overflow:
+    if (current or overflow) and not complete_only:
         yield current, overflow
 
 
@@ -868,10 +889,12 @@ def parse_signatures(data: Union[str, BytesLike], *, strict: bool = False) -> Pa
 
     In strict mode the first problem raises :class:`ParseError`; otherwise
     malformed prototypes are skipped and reported in the result.  Input above
-    :data:`MAX_SIGNATURE_FILE_BYTES` always raises.
+    :data:`MAX_SIGNATURE_FILE_BYTES` always raises.  Beyond :data:`MAX_TOKENS`
+    tokens strict mode raises; otherwise the prototypes ended before that point
+    are used and the rest of the input is reported and ignored.
     """
     text = decode_text(data, limit=MAX_SIGNATURE_FILE_BYTES, errors="strict" if strict else "replace")
-    tokens, token_errors = _tokenize(text)
+    tokens, token_errors, stopped_line = _tokenize(text, lenient=not strict)
     if strict and token_errors:
         first = token_errors[0]
         message = first.value if len(first.value) > 1 else f"unexpected character {first.value!r}"
@@ -880,7 +903,10 @@ def parse_signatures(data: Union[str, BytesLike], *, strict: bool = False) -> Pa
     issues: List[ParseIssue] = []
     error_count = 0
     ignored = 0
-    for statement, overflow in _statements(tokens):
+    if stopped_line is not None:
+        error_count += 1
+        issues.append(ParseIssue(stopped_line, 0, f"more than {MAX_TOKENS} tokens; the rest of the file was not read"))
+    for statement, overflow in _statements(tokens, complete_only=stopped_line is not None):
         try:
             if overflow is not None:
                 raise _StatementError(f"declaration longer than {MAX_STATEMENT_TOKENS} tokens", overflow)
@@ -920,7 +946,7 @@ _UNSAFE_IN_DECL = frozenset({";", "{", "}", "->", "=", "#"})
 def _clean_tokens(text: str) -> Optional[List[_Token]]:
     """Tokens of a declaration fragment, or None if it cannot be written back safely."""
     try:
-        tokens, errors = _tokenize(text)
+        tokens, errors, _ = _tokenize(text)
     except ParseError:
         return None
     if errors or any(

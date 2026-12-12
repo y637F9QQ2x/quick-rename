@@ -98,6 +98,12 @@ def sanitize_name(raw: object, max_length: int = NAME_MAX_LENGTH) -> str:
     return name if _IDENTIFIER.match(name) else ""
 
 
+def _suffixed(stem: str, number: int, max_length: int = NAME_MAX_LENGTH) -> str:
+    """``stem`` with the suffix ``_<number>``, shortened so the result is at most ``max_length`` long."""
+    suffix = f"_{number}"
+    return stem[: max(1, max_length - len(suffix))].rstrip("_") + suffix
+
+
 def unique_name(
     base: str,
     is_taken: Callable[[str], bool],
@@ -105,12 +111,14 @@ def unique_name(
     *,
     max_length: int = NAME_MAX_LENGTH,
     max_tries: Optional[int] = None,
+    start: int = 2,
 ) -> Optional[str]:
     """``base``, or ``base_2``, ``base_3`` ... : the first one that is not taken.
 
     Returns None when ``base`` is empty or looks like a generated name, when the
     suffixed names would look generated (``var`` would give ``var_2``), or when
-    ``max_tries`` suffixes are all taken.
+    the suffixes up to ``max_tries + 1`` are all taken.  ``start`` is the first
+    suffix tried (a caller that knows the lower ones are taken skips them).
     """
     if not base or is_placeholder(base):
         return None
@@ -118,9 +126,8 @@ def unique_name(
         return base
     stem = base.rstrip("_") or base
     limit = _MAX_SUFFIX_TRIES if max_tries is None else max(0, max_tries)
-    for number in range(2, limit + 2):
-        suffix = f"_{number}"
-        candidate = stem[: max(1, max_length - len(suffix))].rstrip("_") + suffix
+    for number in range(max(2, start), limit + 2):
+        candidate = _suffixed(stem, number, max_length)
         if is_placeholder(candidate):
             return None
         if not is_taken(candidate):

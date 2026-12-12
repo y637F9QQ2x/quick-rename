@@ -26,13 +26,13 @@ from __future__ import annotations
 
 import itertools
 from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .detector import is_auto_name
 from .errors import ModelError
 from .models import FuncModel, GlobalRef
 from .naming import strip_decorations
-from .naming import NAME_MAX_LENGTH, sanitize_name, unique_name
+from .naming import NAME_MAX_LENGTH, _suffixed, sanitize_name
 
 __all__ = ["MAX_PASSES", "Rename", "RenameEngine", "RenameResult", "Skip", "check_result", "sanitize_name"]
 
@@ -167,6 +167,11 @@ class _Run:
         self.errors: List[str] = []
         self.view: Optional[FuncModel] = None
         self.pending: List[Tuple[str, str, str]] = []  # held-back fallbacks: (rule, original variable, name)
+        # Suffix bookkeeping, so that a search for a free "<stem>_<n>" need not start at 2 every time:
+        # every "<stem>_<j>" with 2 <= j < _hint[stem] is taken (by a variable or a reserved name) and does
+        # not look generated, and _passed[name] lists (stem, j) for each such candidate called name.
+        self._hint: Dict[str, int] = {}
+        self._passed: Dict[str, List[Tuple[str, int]]] = {}
 
     # ---------------------------------------------------------- helpers
 
@@ -185,6 +190,45 @@ class _Run:
 
     def _is_placeholder(self, name: str) -> bool:
         return is_auto_name(name, self.arch)
+
+    def _unique(self, name: str, var: str, taken: Callable[[str], bool]) -> Optional[str]:
+        """``name`` or its first free suffixed form for the variable currently named ``var``.
+
+        The result is the one :func:`~.naming.unique_name` gives (searching from
+        ``_2`` with at most as many tries as there are variables and reserved
+        names), but the suffixes known to be taken are skipped, so that many
+        variables proposed the same name cost linear, not quadratic, time.
+        """
+        if not taken(name):
+            return name
+        stem = name.rstrip("_") or name
+        start = self._hint.get(stem, 2)
+        # every candidate below start is taken by someone else, unless it is var's own name: then the
+        # search from _2 would have stopped there
+        if any(passed_stem == stem and number < start for passed_stem, number in self._passed.get(var, ())):
+            return var
+        limit = len(self.owner) + len(self.reserved) + 1
+        found: Optional[str] = None
+        number = start
+        while number < limit + 2:
+            candidate = _suffixed(stem, number)
+            if self._is_placeholder(candidate):
+                break  # the suffixed names would look generated
+            if not taken(candidate):
+                found = candidate
+                break
+            number += 1
+        for skipped in range(start, number):
+            entries = self._passed.setdefault(_suffixed(stem, skipped), [])
+            if (stem, skipped) not in entries:
+                entries.append((stem, skipped))
+        self._hint[stem] = number
+        return found
+
+    def _release(self, name: str) -> None:
+        """``name`` is no longer a variable's name: searches must consider its suffixes again."""
+        for stem, number in self._passed.pop(name, ()):
+            self._hint[stem] = min(self._hint.get(stem, 2), number)
 
     def _claim(self, original: str, rule: str, wanted: str) -> bool:
         """A proposal kept the current name: the variable counts as named from now on."""
@@ -223,13 +267,14 @@ class _Run:
                 return False
             return candidate in self.owner or candidate in self.reserved
 
-        final = unique_name(name, taken, self._is_placeholder, max_tries=len(self.owner) + len(self.reserved) + 1)
+        final = self._unique(name, var, taken)
         if final is None:
             self._skip(rule, var, wanted, SKIP_NO_UNIQUE)
             return False
         if final == var:
             return self._claim(original, rule, wanted)
         del self.owner[var]
+        self._release(var)
         self.owner[final] = original
         self.current[original] = final
         self._record(original, rule, wanted)

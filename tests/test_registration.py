@@ -13,6 +13,7 @@ import sys
 import uuid
 
 import binaryninja as bn
+import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PACKAGE_DIR = "quick_rename"
@@ -100,5 +101,17 @@ def test_entry_point_swallows_import_error_without_binary_ninja(monkeypatch):
         module = _load_entry(name)
         assert module.__name__ == name
         assert bn.PluginCommand.registered == []
+    finally:
+        _unload(name)
+
+
+def test_entry_point_reraises_unrelated_import_errors(monkeypatch):
+    name = "bnplugin_" + uuid.uuid4().hex[:12]
+    monkeypatch.setitem(sys.modules, f"{name}.{PACKAGE_DIR}.core.report", None)  # a broken module of the plugin
+    try:
+        with pytest.raises(ImportError) as info:
+            _load_entry(name)
+        assert info.value.name == f"{name}.{PACKAGE_DIR}.core.report"
+        assert bn.PluginCommand.registered == [] and bn.Settings.schema == {}
     finally:
         _unload(name)

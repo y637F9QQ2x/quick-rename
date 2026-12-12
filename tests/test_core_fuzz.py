@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import random
+import time
 
 import pytest
 
@@ -223,6 +224,22 @@ def test_fuzz_model_round_trip():
     for _ in range(ITERATIONS):
         model = generator.model()
         assert loads_model(dumps_model(model)) == model.normalized()
+
+
+def test_repeated_fragments_parse_in_bounded_time():
+    """Every fragment (and lone quotes) repeated 1000-5000 times: lenient parsing never raises, strict
+    parsing raises only ParseError, and the whole run stays far below an algorithmic bound of 30 s."""
+    rng = random.Random(SEED)
+    start = time.perf_counter()
+    for fragment in FRAGMENTS + ['"', "'", '\\"\\\n', "'\\\n"]:
+        text = fragment * rng.randint(1000, 5000)
+        result = parse_signatures(text)
+        assert result.error_count >= len(result.errors)
+        try:
+            parse_signatures(text, strict=True)
+        except ParseError as exc:
+            assert exc.message
+    assert time.perf_counter() - start < 30
 
 
 @pytest.mark.parametrize("size", [0, 1, 1000])

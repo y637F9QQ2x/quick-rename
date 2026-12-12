@@ -1,9 +1,10 @@
 # Quick Rename
 
 Deterministic, rule-based names for Binary Ninja's automatically named variables
-(`var_18`, `rax_1`, `arg2` ...), derived from the code around them, in the spirit of
-the names IDA's decompiler gives. There is no language model and no network access:
-the names come from fixed rules, so the same function always gets the same names.
+(`var_18`, `rax_1`, `arg2` ...), derived from the code around them. The rules follow
+the variable renaming that Hex-Rays describes for the IDA Pro decompiler (see
+[Prior art](#prior-art)). There is no language model and no network access: the names
+come from fixed rules, so the same function always gets the same names.
 
 Before:
 
@@ -78,15 +79,16 @@ A variable may be renamed when its name is one Binary Ninja generated:
   `si`, `fs`, `zero` ...) count only with a numeric suffix;
 - each optionally followed by `_N` (split variables).
 
-Names you gave and names from debug information are never changed. A variable you
-retyped keeps its generated name and still counts as unnamed; a generated-looking
-name you chose yourself is respected: one that is not the default name of the
-variable's own storage, such as `rax` for a stack variable, `var_18` for a register,
-`var_40` for the stack variable at offset -0x18 (whose default is `var_18`) or
-`arg3` for the first parameter. If two variables share a name, neither is renamed. With
-`quick_rename.renameAnalysisNames` also names nobody chose explicitly (names
-Binary Ninja derived itself) are improved; names from the function's prototype are
-always kept.
+Names you gave are never changed, and names from debug information are kept unless
+`quick_rename.renameAnalysisNames` is on (see below). A variable you retyped keeps its
+generated name and still counts as unnamed; a generated-looking name you chose
+yourself is respected: one that is not the default name of the variable's own storage,
+such as `rax` for a stack variable, `var_18` for a register, `var_40` for the stack
+variable at offset -0x18 (whose default is `var_18`) or `arg3` for the first
+parameter. If two variables share a name, neither is renamed. With
+`quick_rename.renameAnalysisNames` also names nobody chose explicitly (names Binary
+Ninja derived itself, including names from debug information) are improved; names from
+the function's prototype are always kept.
 
 New names consist of ASCII letters, digits and underscores, are at most 64
 characters long, and never look generated themselves. C and C++ keywords and common
@@ -123,9 +125,13 @@ For each called function the first of these that knows it is used:
    the parameter names a function just got are used for its callers;
 3. the built-in list of 577 C library, POSIX, glibc (`__*_chk`), Microsoft C runtime,
    Win32 (kernel32, user32, advapi32, ws2_32, wininet, winhttp, shell32, ole32),
-   native API and kernel functions. Its parameter names follow the Linux man pages,
-   the Linux Standard Base and the Microsoft Win32/WDK documentation. Windows
-   functions are listed under their `W` name and also match the `A` name.
+   native API and kernel functions. Its parameter names follow the public
+   documentation: the Linux man pages, the Linux Standard Base and Microsoft's Win32
+   and Windows Driver Kit reference. The two undocumented loader functions
+   `LdrGetProcedureAddress` and `GetProcAddressForCaller` use the parameter names of
+   the documented `GetProcAddress` (`hModule`, `lpProcName`) and plain descriptive
+   words. Windows functions are listed under their `W` name and also match the `A`
+   name.
 
 Import decorations are ignored when looking a function up: `__imp_`, `j_`,
 `@plt`, symbol versions (`@@GLIBC_2.2.5`), stdcall suffixes (`_CreateFileW@28`), a
@@ -196,14 +202,14 @@ resource scope), so each database can have its own signature file and rules.
 | `quick_rename.resolvedFunctionPrefix` | `pfn` | Prefix for resolved function pointers (empty: the function's name). |
 | `quick_rename.returnValueFallback` | on | Use `f_result` when a called function has no better name. |
 | `quick_rename.useBinaryNinjaTypes` | on | Use parameter names from Binary Ninja's types of called functions. |
-| `quick_rename.signatureFile` | empty | Path of a signature file. |
+| `quick_rename.signatureFile` | empty | Path of a signature file: a regular file on a local disk. Network paths (`\\server\share\...`, `//server/...`) and device paths are refused without being opened, also when a database sets them, and the rename goes on without the file. |
 | `quick_rename.renameAnalysisNames` | off | Also rename variables whose names Binary Ninja chose (includes debug information names). |
 | `quick_rename.maxPasses` | 10 | Maximum number of passes (1 to 10). |
 | `quick_rename.showReportAfterRenaming` | off | Show the report of Rename Variables even when everything was applied. |
 | `quick_rename.confirmAllFunctions` | on | Ask before renaming or resetting all functions. |
 | `quick_rename.skipLibraryFunctions` | on | Leave library functions (signature or WARP matches) alone in runs over all functions. |
 | `quick_rename.allFunctionsSweeps` | 1 | Sweeps over all functions (1 to 3); stops early when a sweep renames nothing. |
-| `quick_rename.renameAfterAnalysis` | off | Rename all functions automatically when the initial analysis of a file finishes. This happens once per file: the database remembers it (view metadata `quick_rename.autoRan`), so reopening a saved database does not rename again, not even after *Reset Quick Rename Names in All Functions*. A run that fails before its renames are committed (they are rolled back) is forgotten, so the next initial analysis of the file tries again. |
+| `quick_rename.renameAfterAnalysis` | off | Rename all functions automatically when the initial analysis of a file finishes. This happens once per file: the database remembers it (view metadata `quick_rename.state`; a mark that the first release stored as `quick_rename.autoRan` is still honoured and moves to the new key the next time it changes), so reopening a saved database does not rename again, not even after *Reset Quick Rename Names in All Functions*. A run that fails before its renames are committed (they are rolled back) is forgotten, so the next initial analysis of the file tries again. |
 
 ## Signature files
 
@@ -225,8 +231,11 @@ char *my_strcpy(char *dst, const char *src) -> =dst;
 Unnamed parameters, `...`, arrays, function pointers, SAL annotations,
 `__attribute__`/`__declspec` and C++ qualified names (`IUnknownVtbl::QueryInterface`)
 are understood. Malformed prototypes are reported with their line and column and
-skipped; the rest of the file is still used. Files are read as UTF-8, or as
-UTF-16/UTF-32 when they start with a byte order mark, and may be up to 8 MiB.
+skipped; the rest of the file is still used. A string literal longer than 4096
+characters counts as unterminated, so the statement holding it is skipped. Files
+are read as UTF-8, or as UTF-16/UTF-32 when they start with a byte order mark, and
+may be up to 8 MiB; at most 2,000,000 tokens (about 5 MiB of typical prototypes)
+are read, and the rest of a larger file is reported and ignored.
 
 ## Limitations
 
@@ -241,9 +250,52 @@ UTF-16/UTF-32 when they start with a byte order mark, and may be up to 8 MiB.
   Binary Ninja passes plugin commands the line, not the token under the cursor.
 - Swift names are not demangled into selectors the way Objective-C methods are.
 - Extremely large functions are only partly analysed (500,000 expression nodes,
-  100,000 statements, about 110 levels of expression nesting); the report says so.
+  100,000 statements); the report says so. A subexpression nested more than about
+  110 levels deep, or a statement that cannot be modelled, is skipped on its own and
+  the rest of the function is still analysed; the report counts them.
 - A variable without a type cannot be renamed through the API and is reported as not
   applied.
+
+## Prior art
+
+Quick Rename owes its idea, its name and most of its rules to the work below, with
+thanks to their authors. It is a small, independent helper that covers only part of
+what these tools do.
+
+- The Hex-Rays decompiler of [IDA Pro](https://hex-rays.com/ida-pro) (Hex-Rays SA,
+  proprietary license) renames placeholder variables automatically since IDA 7.6, and
+  its *Quick Rename* action (Shift+N) carries names across assignments. Igor
+  Skochinsky describes the rules in
+  [Igor's tip of the week #76: Quick Rename](https://hex-rays.com/blog/igors-tip-of-the-week-76-quick-rename):
+  names from the parameter a variable is passed to, from the called function, from a
+  string constant, from structure members and from the other side of an assignment,
+  with a numeric suffix when a name is taken. This plugin's name and most of its rules
+  follow that description, and the `/etc/fstab` example above is theirs.
+- [Binary Ninja](https://binary.ninja) (Vector 35 Inc., proprietary license) itself
+  names variables after the parameters of the functions they are passed to since
+  [version 3.5](https://binary.ninja/2023/09/15/3.5-expanded-universe.html)
+  ("Automatic Variable Naming"); Quick Rename keeps those names unless
+  `quick_rename.renameAnalysisNames` is on. Vector 35's
+  [Sidekick](https://docs.sidekick.binary.ninja/) add-on (commercial) suggests
+  variable names with a language model.
+- The feature request
+  [Quick Rename/Automatic Renaming similar to IDA (#2967)](https://github.com/Vector35/binaryninja-api/issues/2967)
+  by agnosticlines in the Binary Ninja API repository set out these rules for Binary
+  Ninja.
+- The built-in parameter names come from public documentation: the
+  [Linux man-pages project](https://www.kernel.org/doc/man-pages/) (each page carries
+  its own license), the [Linux Standard Base](https://refspecs.linuxfoundation.org/lsb.shtml)
+  (Linux Foundation) and Microsoft's
+  [Win32](https://learn.microsoft.com/windows/win32/api/) and
+  [Windows Driver Kit](https://learn.microsoft.com/windows-hardware/drivers/ddi/)
+  reference. The list holds only function names, parameter types and parameter
+  names, written for this plugin.
+
+No code from these projects is used; this implementation follows the public Hex-Rays
+description of the renaming rules and the public API documentation listed above, and
+no header file or documentation text is copied. Quick Rename is not affiliated with or
+endorsed by Hex-Rays SA, Vector 35 Inc., the Linux man-pages project, the Linux
+Foundation or Microsoft.
 
 ## Development
 
@@ -251,14 +303,17 @@ The logic lives in `quick_rename/core` (standard library only, no Binary Ninja
 imports); `bn_adapter.py` converts HLIL to the core's models and writes names back,
 and `plugin.py` registers the commands and settings. The tests run without Binary
 Ninja against a stand-in for its API in `tests/fake_binaryninja`; when a Binary Ninja
-installation is found (or `BN_API_PATH` points at its `python` directory),
-`tests/test_api_parity.py` also checks the stand-in and the API members the plugin
-uses against the real API's Python sources.
+installation is found, `tests/test_api_conformance.py` also checks the stand-in and
+the API members the plugin uses against the real API's Python sources.
 
 ```
 python -m pip install pytest
 python -m pytest tests/ -v
 ```
+
+| Environment variable | Effect |
+|---|---|
+| `BN_API_PATH` | Binary Ninja's `python` directory (the one holding the `binaryninja` package), for `tests/test_api_conformance.py` when the installation is not in a default location. |
 
 Coverage of the core package (requires `coverage`):
 
@@ -267,6 +322,10 @@ python -m coverage run -m pytest tests/
 python -m coverage report
 ```
 
+`.github/workflows/release.yml` is the release workflow of Vector 35's
+[sample_plugin](https://github.com/Vector35/sample_plugin) (MIT license), copied
+unchanged as that project invites plugin authors to do.
+
 ## License
 
-MIT, Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).

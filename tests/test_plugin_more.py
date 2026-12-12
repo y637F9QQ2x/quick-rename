@@ -10,6 +10,7 @@ from binaryninja import HLIL, Symbol, SymbolType, Type, VariableSourceType
 
 from quick_rename import bn_adapter as adapter
 from quick_rename import plugin
+from quick_rename.core import report as report_module
 from quick_rename.core.report import CANCELLED_NOTE
 from quick_rename.core.rules import DEFAULT_GENERIC_PARAMETER_NAMES
 
@@ -49,6 +50,16 @@ def command(name):
 
 def markdown_reports():
     return [report for report in bn.reports if report["kind"] == "markdown"]
+
+
+def rename_all_runs():
+    """The runs over several functions started so far (single-function commands start tasks too)."""
+    return [task for task in bn.BackgroundTaskThread.started if isinstance(task, plugin.RenameAllTask)]
+
+
+def escaped(text):
+    """``text`` as it appears in the Markdown of a report (notes and footers are escaped there)."""
+    return report_module._plain(text)
 
 
 # ---------------------------------------------------------------- settings
@@ -180,7 +191,7 @@ def test_failures_and_notes_open_a_report(registered, view, tmp_path):
     other = make_function(view, 0x2000)
     bn.Settings().set_string(plugin.SETTING_SIGNATURE_FILE, str(tmp_path / "missing.h"))
     command("Rename Variables").action(view, other)
-    assert "## Notes" in markdown_reports()[-1]["contents"] and "missing.h" in markdown_reports()[-1]["contents"]
+    assert "## Notes" in markdown_reports()[-1]["contents"] and escaped("missing.h") in markdown_reports()[-1]["contents"]
 
 
 def test_signature_file_problems_are_reported_once_per_version_of_the_file(registered, view, tmp_path):
@@ -191,7 +202,7 @@ def test_signature_file_problems_are_reported_once_per_version_of_the_file(regis
     first = make_function(view)
     command("Rename Variables").action(view, first)
     assert first.vars[0].name == "block"  # the good prototypes are used
-    assert len(markdown_reports()) == 1 and "1 problem(s)" in markdown_reports()[-1]["contents"]
+    assert len(markdown_reports()) == 1 and escaped("1 problem(s)") in markdown_reports()[-1]["contents"]
     for start in (0x2000, 0x3000):  # later runs do not open the report again ...
         command("Rename Variables").action(view, make_function(view, start))
     line_func = make_function(view, 0x4000)
@@ -206,11 +217,11 @@ def test_signature_file_problems_are_reported_once_per_version_of_the_file(regis
     command("Rename Variables").action(view, nothing)  # nothing left: the message does not repeat the problem
     assert "problem(s)" not in bn.message_boxes[-1]["text"]
     command("Preview Renames").action(view, nothing)  # an explicit report still lists it
-    assert "1 problem(s)" in markdown_reports()[-1]["contents"]
+    assert escaped("1 problem(s)") in markdown_reports()[-1]["contents"]
     # a changed file is a new version: its problems are shown again
     signature_file.write_text("void *malloc(size_t size) -> block;\nint broken(;\nint worse(int,, int);\n", encoding="utf-8")
     command("Rename Variables").action(view, make_function(view, 0x6000))
-    assert "2 problem(s)" in markdown_reports()[-1]["contents"]
+    assert escaped("2 problem(s)") in markdown_reports()[-1]["contents"]
     reports = len(markdown_reports())
     command("Rename Variables").action(view, make_function(view, 0x7000))
     assert len(markdown_reports()) == reports
@@ -219,7 +230,7 @@ def test_signature_file_problems_are_reported_once_per_version_of_the_file(regis
     failing.rejected_names.add("block")
     command("Rename Variables").action(view, failing)
     assert len(markdown_reports()) == reports + 1 and "## Not applied" in markdown_reports()[-1]["contents"]
-    assert "2 problem(s)" in markdown_reports()[-1]["contents"]  # listed along, for context
+    assert escaped("2 problem(s)") in markdown_reports()[-1]["contents"]  # listed along, for context
 
 
 def test_notes_shown_once_also_for_messages_and_selected_renames(registered, view, tmp_path):
@@ -331,13 +342,14 @@ def test_preview_shows_evidence_and_a_hint(registered, view):
     command("Preview Renames").action(view, func)
     report = markdown_reports()[-1]
     assert "| `var_18` | `str_etc_passwd` | Name String Variables | assigned \"/etc/passwd\" |" in report["contents"]
-    assert "Apply Selected Renames... lets you choose" in report["contents"] and report["view"] is view
+    assert escaped("Apply Selected Renames... lets you choose") in report["contents"] and report["view"] is view
     empty = view.add_function(0x2000)
     empty.add_var("count")
     empty.root = HLIL.block()
     command("Preview Renames").action(view, empty)
     report = markdown_reports()[-1]
-    assert "No variable in sub_2000 would be renamed." in report["contents"]
+    assert escaped("No variable in sub_2000 would be renamed.") in report["contents"]
+    assert "No variable in sub_2000 would be renamed." in report["plaintext"]
 
 
 def test_apply_selected_renames(registered, view):
@@ -523,7 +535,7 @@ def test_rename_after_initial_analysis(registered, view):
     callback(view)  # no confirmation
     assert bn.BackgroundTaskThread.started and view.functions[0].vars[0].name == "mem" and bn.message_boxes == []
     assert len(markdown_reports()) == 1  # names were given: the report is shown
-    assert view.metadata[adapter.AUTO_RUN_KEY] == 1 and adapter.auto_run_done(view)
+    assert view.metadata[adapter.STATE_KEY] == {"version": 1, "autoRan": True} and adapter.auto_run_done(view)
     callback(view)  # e.g. the database is opened again: it already ran for this file, so nothing runs
     assert len(bn.BackgroundTaskThread.started) == 1 and len(markdown_reports()) == 1
     assert any("already ran for this file" in text for text in bn.logged("info"))
@@ -538,23 +550,23 @@ def test_rename_after_initial_analysis_does_not_undo_a_reset(registered, view):
     command("Reset Quick Rename Names in All Functions").action(view)
     assert func.vars[0].name == "rax_1" and adapter.recorded_names(func) == {}
     callback(view)  # the saved database is reopened
-    assert func.vars[0].name == "rax_1" and len(bn.BackgroundTaskThread.started) == 1
+    assert func.vars[0].name == "rax_1" and len(rename_all_runs()) == 1  # (the reset ran in tasks of its own)
     # a new file (no mark in its metadata) is renamed once
     other = bn.BinaryView(b"\x00" * 0x100, arch=bn.Architecture("x86_64"))
     second = make_function(other)
     callback(other)
-    assert second.vars[0].name == "mem" and len(bn.BackgroundTaskThread.started) == 2
+    assert second.vars[0].name == "mem" and len(rename_all_runs()) == 2
 
 
 def test_rename_after_initial_analysis_failures(registered, view, monkeypatch):
     make_function(view)
     callback = bn.BinaryViewType.initial_analysis_callbacks[-1]
     bn.Settings().set_bool(plugin.SETTING_AFTER_ANALYSIS, True)
-    plugin._RUNNING.add(id(view))
+    plugin._RUNNING.add(plugin._view_key(view))
     callback(view)  # cannot start: the mark is taken back so a later analysis may try again
     assert any("Rename After Initial Analysis failed" in text for text in bn.logged("error"))
-    assert not adapter.auto_run_done(view) and adapter.AUTO_RUN_KEY not in view.metadata
-    plugin._RUNNING.discard(id(view))
+    assert not adapter.auto_run_done(view) and adapter.STATE_KEY not in view.metadata
+    plugin._RUNNING.discard(plugin._view_key(view))
 
     def refuse(key, md, flags=None, isAuto=None):  # noqa: N803 - real API name
         raise RuntimeError("read-only metadata")
@@ -580,7 +592,7 @@ def test_rename_after_initial_analysis_retries_after_a_rolled_back_failure(regis
     task = bn.BackgroundTaskThread.started[-1]
     assert task.error == "bookkeeping broke" and task.auto_run and not task.committed
     assert [var.name for var in func.vars] == ["rax_1", "var_18"] and view.transactions == ["begin", "revert"]
-    assert not adapter.auto_run_done(view) and adapter.AUTO_RUN_KEY not in view.metadata
+    assert not adapter.auto_run_done(view) and adapter.STATE_KEY not in view.metadata
     assert "tries again after the next initial analysis" in bn.message_boxes[-1]["text"]
     callback(view)  # the next initial analysis (e.g. the file is opened again) retries and succeeds
     assert len(bn.BackgroundTaskThread.started) == 2 and func.vars[0].name == "mem" and adapter.auto_run_done(view)
@@ -606,19 +618,86 @@ def test_rename_after_initial_analysis_keeps_the_mark_once_renames_were_committe
     make_function(other)
     monkeypatch.setattr(plugin.RenameAllTask, "_merge", staticmethod(lambda *args, **kwargs: 1 / 0))
     bn.Settings().set_bool(plugin.SETTING_CONFIRM_ALL, False)
-    other.store_metadata(adapter.AUTO_RUN_KEY, 1)
+    other.store_metadata(adapter.STATE_KEY, {"version": 1, "autoRan": True})
     command("Rename Variables in All Functions").action(other)
     assert bn.BackgroundTaskThread.started[-1].error and adapter.auto_run_done(other)
 
 def test_auto_run_marks_survive_odd_metadata(view):
     assert adapter.auto_run_done(view) is False
-    view.metadata[adapter.AUTO_RUN_KEY] = 0
+    view.metadata[adapter.STATE_KEY] = {"version": 1, "autoRan": False}
     assert adapter.auto_run_done(view) is False
     assert adapter.mark_auto_run(view) is True and adapter.auto_run_done(view) is True
     adapter.clear_auto_run(view)
     assert adapter.auto_run_done(view) is False
     adapter.clear_auto_run(object())  # no metadata API: ignored
     assert adapter.auto_run_done(object()) is False and adapter.mark_auto_run(object()) is False
+
+
+def test_auto_run_state_key_follows_the_package_name():
+    assert adapter.STATE_KEY == "quick_rename.state" and adapter.STATE_VERSION == 1
+    assert adapter.LEGACY_AUTO_RUN_KEY == "quick_rename.autoRan"
+
+
+def test_auto_run_mark_of_version_1_0_0_is_carried_over(view):
+    view.metadata[adapter.LEGACY_AUTO_RUN_KEY] = 1  # a database saved by the first release
+    assert adapter.auto_run_done(view) is True
+    assert adapter.LEGACY_AUTO_RUN_KEY in view.metadata  # reading changes nothing
+    assert adapter.mark_auto_run(view) is True  # the next write moves the mark to the new key
+    assert view.metadata == {adapter.STATE_KEY: {"version": 1, "autoRan": True}}
+    view.metadata = {adapter.LEGACY_AUTO_RUN_KEY: 1}
+    adapter.clear_auto_run(view)  # forgetting the run forgets the old mark too
+    assert view.metadata == {} and adapter.auto_run_done(view) is False
+    view.metadata = {adapter.LEGACY_AUTO_RUN_KEY: 0}
+    assert adapter.auto_run_done(view) is False
+
+
+def test_auto_run_mark_of_version_1_0_0_survives_a_failed_write(view, monkeypatch):
+    view.metadata[adapter.LEGACY_AUTO_RUN_KEY] = 1
+
+    def refuse(key, md, flags=None, isAuto=None):  # noqa: N803 - real API name
+        raise RuntimeError("read-only metadata")
+
+    monkeypatch.setattr(view, "store_metadata", refuse)
+    assert adapter.mark_auto_run(view) is False
+    assert view.metadata == {adapter.LEGACY_AUTO_RUN_KEY: 1} and adapter.auto_run_done(view) is True
+
+
+def test_auto_run_after_upgrade_does_not_rename_again(registered, view):
+    func = make_function(view)
+    view.metadata[adapter.LEGACY_AUTO_RUN_KEY] = 1  # renamed automatically by the first release, then reset by hand
+    bn.Settings().set_bool(plugin.SETTING_AFTER_ANALYSIS, True)
+    bn.BinaryViewType.initial_analysis_callbacks[-1](view)
+    assert bn.BackgroundTaskThread.started == [] and func.vars[0].name == "rax_1"
+    assert any("already ran for this file" in text for text in bn.logged("info"))
+
+
+@pytest.mark.parametrize(
+    "stored",
+    ["text", ["version", 1], {"autoRan": True}, {"version": "1", "autoRan": True}, {"version": True, "autoRan": True},
+     {"version": 0, "autoRan": True}, {"version": 1, "autoRan": "yes"}, None],
+)
+def test_corrupt_auto_run_state_reads_as_not_run_and_is_replaced(view, stored):
+    view.metadata[adapter.STATE_KEY] = stored
+    view.metadata[adapter.LEGACY_AUTO_RUN_KEY] = 1  # ignored: the new key is present
+    assert adapter.auto_run_done(view) is False
+    assert adapter.mark_auto_run(view) is True
+    assert view.metadata == {adapter.STATE_KEY: {"version": 1, "autoRan": True}}
+
+
+def test_auto_run_state_of_a_newer_version_is_read_but_never_overwritten(registered, view):
+    newer = {"version": 2, "autoRan": True, "future": [1, 2]}
+    view.metadata[adapter.STATE_KEY] = newer
+    assert adapter.auto_run_done(view) is True
+    assert adapter.mark_auto_run(view) is False
+    adapter.clear_auto_run(view)
+    assert view.metadata[adapter.STATE_KEY] == newer
+    unknown = {"version": 3, "future": True}  # no mark this version understands: the run cannot be recorded
+    view.metadata[adapter.STATE_KEY] = unknown
+    make_function(view)
+    bn.Settings().set_bool(plugin.SETTING_AFTER_ANALYSIS, True)
+    bn.BinaryViewType.initial_analysis_callbacks[-1](view)
+    assert bn.BackgroundTaskThread.started == [] and view.metadata[adapter.STATE_KEY] == unknown
+    assert any("cannot record the run" in text for text in bn.logged("warn"))
 
 
 # -------------------------------------------------------------------- reset

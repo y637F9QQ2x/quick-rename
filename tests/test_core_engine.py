@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import time
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -13,7 +14,8 @@ from quick_rename.core import engine as engine_module
 from quick_rename.core.engine import MAX_PASSES, Rename, RenameEngine, RenameResult, check_result, sanitize_name
 from quick_rename.core.errors import ModelError
 from quick_rename.core.models import AddrOf, Assign, Call, Const, FieldAccess, FuncModel, StrConst, UnaryOp, Var
-from quick_rename.core.rules import RULE_NAMES, CopyPropRule, default_rules
+from quick_rename.core.naming import unique_name
+from quick_rename.core.rules import RULE_NAMES, CopyPropRule, Proposal, default_rules
 
 
 def auto(name, type_hint=None):
@@ -404,6 +406,110 @@ def test_properties_on_random_models(seed):
         assert RenameEngine(default_rules(enabled={"pointer_prefix": engine.rules[-1].enabled})).run(func.normalized()) == result
         if result.converged:
             assert engine.run(result.apply(func)).renames == ()  # idempotent
+
+
+# ------------------------------------------------------- suffix search
+
+
+class _ReferenceRun(engine_module._Run):
+    """The engine with the plain suffix search: unique_name from _2 for every proposal."""
+
+    def _unique(self, name, var, taken):
+        return unique_name(name, taken, self._is_placeholder, max_tries=len(self.owner) + len(self.reserved) + 1)
+
+
+@dataclass(frozen=True)
+class PoolRule:
+    """Proposes for most variables a name from a small pool, chosen by the variable's current name."""
+
+    name: str
+    pool: tuple
+    fallback: bool = False
+    enabled: bool = True
+
+    def apply(self, func):
+        proposals = {}
+        for var in func.table().values():
+            pick = random.Random(f"{self.name}:{var.name}").randrange(len(self.pool) + 1)
+            if pick < len(self.pool):
+                wanted = self.pool[pick]
+                proposals[var.name] = Proposal(wanted, "pool", fallback=True) if self.fallback else wanted
+        return proposals
+
+
+POOL = ("a", "a_", "a_2", "a_3", "b", "b_2", "x" * 70, "x" * 69 + "y", "var", "hFile", "hFile_2")
+
+
+def _collision_model(rng):
+    names = [f"var_{8 * (index + 1):x}" for index in range(rng.randint(1, 40))]
+    names += rng.sample(["a_2", "a_4", "b", "hFile", "hFile_3", "a", "c_2"], rng.randint(0, 4))
+    variables = tuple(Var(name, rng.random() < 0.85 or name.startswith("var_")) for name in names)
+    calls = tuple(Call(target, []) for target in rng.sample(["a_5", "b_2", "hFile_4", "x" * 62 + "_2"], rng.randint(0, 3)))
+    return FuncModel(rng.choice(["f", "a_6", "hFile_5"]), (), calls, variables, "x86_64")
+
+
+def _collision_rules(rng):
+    rules = []
+    for index in range(rng.randint(1, 4)):
+        pool = tuple(rng.sample(POOL, rng.randint(1, len(POOL))))
+        rules.append(PoolRule(f"pool{index}", pool, fallback=rng.random() < 0.25))
+    return rules
+
+
+def test_suffix_search_matches_the_plain_search():
+    """The engine's suffix bookkeeping gives exactly the results of searching from _2 every time."""
+    rng = random.Random(20261211)
+    for _ in range(400):
+        func = _collision_model(rng)
+        rules = _collision_rules(rng)
+        passes = rng.randint(1, MAX_PASSES)
+        fast = engine_module._Run(func, list(rules), passes).run()
+        reference = _ReferenceRun(func, list(rules), passes).run()
+        assert fast == reference
+        assert [rename.evidence for rename in fast.renames] == [rename.evidence for rename in reference.renames]
+    generator = ModelGenerator(random.Random(99))
+    for _ in range(200):
+        func = generator.model()
+        rules = default_rules(enabled={"pointer_prefix": rng.random() < 0.5})
+        assert engine_module._Run(func, list(rules), MAX_PASSES).run() == _ReferenceRun(func, list(rules), MAX_PASSES).run()
+
+
+def test_many_variables_with_the_same_name_are_linear():
+    # an algorithmic bound, not a benchmark: the plain search needs about n^2 / 2 checks per pass
+    variables = tuple(auto(f"var_{8 * (index + 1):x}", "void*") for index in range(5000))
+    stmts = tuple(Assign(var, Call("malloc", [Const(16)])) for var in variables)
+    func = FuncModel("f", (), stmts, variables, "x86_64")
+    start = time.perf_counter()
+    result = run(func)
+    assert time.perf_counter() - start < 30
+    assert [rename.new for rename in result.renames] == ["mem"] + [f"mem_{index}" for index in range(2, 5001)]
+    assert result.converged
+
+
+def test_a_freed_suffix_is_given_again():
+    @dataclass(frozen=True)
+    class Move:
+        enabled: bool = True
+        name: ClassVar[str] = "move"
+
+        def apply(self, func):
+            return {"h_2": "moved"} if func.lookup("h_2") is not None and func.lookup("moved") is None else {}
+
+    @dataclass(frozen=True)
+    class Late:
+        enabled: bool = True
+        name: ClassVar[str] = "late"
+
+        def apply(self, func):
+            return {"var_20": "h"} if func.lookup("moved") is not None and func.lookup("var_20") is not None else {}
+
+    variables = (auto("var_8"), auto("var_10"), auto("var_18"), auto("var_20"))
+    func = FuncModel("f", (), (), variables)
+    rules = [Move(), FixedRule({"var_8": "h", "var_10": "h", "var_18": "h"}), Late()]
+    # pass 1 names var_8, var_10 and var_18 h, h_2 and h_3; pass 2 moves h_2 away, and var_20 gets the freed h_2
+    result = RenameEngine(rules).run(func)
+    assert result.mapping == {"var_8": "h", "var_10": "moved", "var_18": "h_3", "var_20": "h_2"}
+    assert result == _ReferenceRun(func, rules, MAX_PASSES).run()
 
 
 def test_copy_rule_alone_never_invents_names():

@@ -572,6 +572,38 @@ def test_apply_only_some_renames_and_record_chains():
     assert len(adapter.recorded_names(func)) == 1
 
 
+def test_a_name_freed_by_another_rename_of_the_batch_is_taken():
+    from quick_rename.core.engine import Rename, RenameResult
+
+    bv = make_view()
+    func = bv.add_function(0x1000)
+    first, second = add_var(func, "rax_1", source=REG), add_var(func, "hFile", source=REG)  # both automatic
+    # rax_1 comes first in the table, but its new name is only free once hFile was renamed
+    result = RenameResult("f", (Rename("rax_1", "hFile", ("r",)), Rename("hFile", "hThing", ("r",))), 1, True)
+    outcome = adapter.apply_renames(func, result, {"rax_1": first, "hFile": second})
+    assert outcome.failed == [] and sorted(outcome.applied) == [("hFile", "hThing"), ("rax_1", "hFile")]
+    assert (first.name, second.name) == ("hFile", "hThing")
+    records = adapter.recorded_names(func)
+    assert records[adapter.variable_key(first)][:2] == ["rax_1", "hFile"]
+    assert records[adapter.variable_key(second)][:2] == ["hFile", "hThing"]
+
+
+def test_names_a_batch_would_only_swap_are_reported():
+    from quick_rename.core.engine import Rename, RenameResult
+
+    bv = make_view()
+    func = bv.add_function(0x1000)
+    first, second = add_var(func, "alpha"), add_var(func, "beta")
+    outside = add_var(func, "gamma")
+    result = RenameResult("f", (Rename("alpha", "beta", ("r",)), Rename("beta", "alpha", ("r",)),
+                                Rename("gamma", "alpha", ("r",))), 1, True)
+    outcome = adapter.apply_renames(func, result, {"alpha": first, "beta": second, "gamma": outside}, only={"alpha", "beta"})
+    assert outcome.applied == [] and sorted(old for old, _, _ in outcome.failed) == ["alpha", "beta"]
+    assert all(reason == "the name is already in use" for _, _, reason in outcome.failed)
+    assert (first.name, second.name, outside.name) == ("alpha", "beta", "gamma")
+    assert adapter.recorded_names(func) == {}
+
+
 # ------------------------------------------------------------- lines and order
 
 

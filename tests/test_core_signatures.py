@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import time
 
 import pytest
 
@@ -337,7 +338,44 @@ def test_error_list_is_capped(monkeypatch):
 def test_token_limit(monkeypatch):
     monkeypatch.setattr(sigmod, "MAX_TOKENS", 50)
     with pytest.raises(ParseError, match="tokens"):
-        parse_signatures("int f(int x);" * 20)
+        parse_signatures("int f(int x);" * 20, strict=True)
+    # lenient mode keeps the prototypes that ended before the limit (7 tokens each: 7 * 7 = 49 <= 50)
+    text = "".join(f"int f{index}(int x);" for index in range(20))
+    result = parse_signatures(text)
+    assert [signature.name for signature in result.signatures] == [f"f{index}" for index in range(7)]
+    assert result.error_count == 1 and len(result.errors) == 1
+    assert "rest of the file was not read" in result.errors[0].message and "50 tokens" in result.errors[0].message
+    # the statement the limit cuts does not become a prototype, even when only its ";" is missing:
+    # 54 tokens stop reading right after the ")" of f7 (49 + 6 = 55 tokens read)
+    monkeypatch.setattr(sigmod, "MAX_TOKENS", 54)
+    cut = parse_signatures(text)
+    assert [signature.name for signature in cut.signatures] == [f"f{index}" for index in range(7)]
+    assert cut.error_count == 1
+
+
+def test_unterminated_strings_with_continuations_parse_in_linear_time():
+    # backslash, quote, backslash, newline: every quote is escaped, so each literal runs on over the
+    # continued lines; the literal length bound keeps the tokenizer linear (an algorithmic bound, not a benchmark)
+    text = ('\\"\\\n' * 262144) + "\n;\nint f(int x);\nint g(int y @);\n"
+    assert len(text) > 1024 * 1024
+    start = time.perf_counter()
+    result = parse_signatures(text)
+    assert time.perf_counter() - start < 30
+    assert "f" in [signature.name for signature in result.signatures]
+    issue = result.errors[-1]
+    assert issue.line == 262144 + 4 and "'@'" in issue.message  # the line count includes the continuations
+
+
+def test_string_literals_are_bounded():
+    result = parse_signatures('int f(int x) "' + "a" * 5000 + '";\n;\nint g(int y);\n')
+    assert result.errors[0].line == 1 and result.errors[0].message == "unterminated string"
+    assert [signature.name for signature in result.signatures] == ["g"]
+    assert sigmod.MAX_STRING_LITERAL == 4096
+    within = parse_signatures('extern "' + "a" * 4000 + '" int h(int z);', strict=True)
+    assert [signature.name for signature in within.signatures] == ["h"]
+    start = time.perf_counter()
+    assert parse_signatures('"' + "a" * (4 * 1024 * 1024)).errors[0].message == "unterminated string"
+    assert time.perf_counter() - start < 30
 
 
 def test_input_size_and_encodings(monkeypatch):
