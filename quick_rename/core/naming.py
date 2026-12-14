@@ -151,7 +151,10 @@ def split_words(text: object) -> list[str]:
 
 
 _FORMAT_SPEC = re.compile(
-    r"%(?:[0-9]+\$)?[-+ #0']*(?:[0-9]+|\*)?(?:\.(?:[0-9]+|\*))?"
+    # The width starts with a nonzero digit: leading zeros are '0' flags, so the flags and the width
+    # never compete for the same characters and a match attempt does not backtrack quadratically
+    # over a run of zeros ("%000...0").  The strings matched are those of "[-+ #0']*(?:[0-9]+|\*)?".
+    r"%(?:[0-9]+\$)?[-+ #0']*(?:[1-9][0-9]*|\*)?(?:\.(?:[0-9]+|\*))?"
     r"(?:hh|h|ll|l|L|q|j|z|Z|t|I64|I32|I|w)?[diouxXeEfFgGaAcCsSpn%]",
     re.ASCII,
 )

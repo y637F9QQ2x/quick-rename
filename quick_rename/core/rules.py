@@ -359,12 +359,22 @@ class StringConstRule:
 
     def apply(self, func: FuncModel) -> Dict[str, str]:
         out: Dict[str, str] = {}
+        names: Dict[str, Optional[str]] = {}
+
+        def usable_name(text: str) -> Optional[str]:
+            if text not in names:
+                names[text] = _usable(func, self._name_for(text))
+            return names[text]
+
+        def open_var(var: Optional[Var]) -> bool:
+            return var is not None and var.name not in out and func.is_unnamed(var.name)
+
         for node in func.walk():
             assigned = _assigned_var(node)
             if assigned is not None:
                 text = as_str_const(assigned[1])
-                if text is not None:
-                    _propose(func, out, assigned[0], _usable(func, self._name_for(text)), f"assigned {_quote(text)}")
+                if text is not None and open_var(assigned[0]):
+                    _propose(func, out, assigned[0], usable_name(text), f"assigned {_quote(text)}")
                 continue
             if isinstance(node, Call) and node.target:
                 spec = _copy_spec(node.target)
@@ -375,7 +385,8 @@ class StringConstRule:
                     continue
                 dest = node.args[spec[0]]
                 var = as_var(dest) or as_addr_of_var(dest)
-                _propose(func, out, var, _usable(func, self._name_for(text)), f"{node.target} copies {_quote(text)}")
+                if open_var(var):
+                    _propose(func, out, var, usable_name(text), f"{node.target} copies {_quote(text)}")
         return out
 
 

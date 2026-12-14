@@ -554,7 +554,7 @@ def _analyse(task: _CommandTask, bv: Any, func: Any, *, log_notes: bool = True
     if log_notes:
         _log_notes(config)
     task.progress = f"{TITLE}: analysing {adapter.function_label(func)}"
-    outcome = adapter.process_function(func, config, apply=False)
+    outcome = adapter.process_function(func, config, apply=False, should_stop=lambda: bool(task.cancelled))
     if task.stopped():
         return None
     return config, outcome
@@ -910,12 +910,13 @@ class RenameAllTask(bn.BackgroundTaskThread):
     committed (the transaction rolled them back), the file's auto-run mark is removed again, so the next
     initial analysis of the file retries instead of the file never being renamed automatically.
     ``running_key`` (see :func:`_view_key`) is released from ``_RUNNING`` when the run ends.
+    Without ``config`` the task reads the settings (and the signature file) itself, off the UI thread.
     """
 
     def __init__(
         self,
         bv: Any,
-        config: adapter.RenameConfig,
+        config: Optional[adapter.RenameConfig],
         *,
         apply: bool = True,
         sweeps: int = 1,
@@ -947,14 +948,20 @@ class RenameAllTask(bn.BackgroundTaskThread):
     def _functions(self) -> List[Any]:
         functions = list(self.bv.functions) if self.selection is None else list(self.selection)
         if self.skip_library:
-            kept = [func for func in functions if not adapter.is_library_function(func)]
+            kept = []
+            for func in functions:
+                if self.cancelled:
+                    return []
+                if not adapter.is_library_function(func):
+                    kept.append(func)
             self.skipped_library = len(functions) - len(kept)
             functions = kept
-        return adapter.call_order(functions)
+        return adapter.call_order(functions, should_stop=lambda: self.cancelled)
 
     def _process(self, func: Any, learned: Dict[str, Any]) -> adapter.FunctionOutcome:
         try:
-            return adapter.process_function(func, self.config, apply=self.apply, learned=learned)
+            return adapter.process_function(func, self.config, apply=self.apply, learned=learned,
+                                            should_stop=lambda: self.cancelled)
         except Exception as exc:  # one broken function must not stop (and roll back) the others
             label = adapter.function_label(func)
             adapter.log("error", f"{label}: Quick Rename failed:\n{traceback.format_exc()}")
@@ -965,7 +972,13 @@ class RenameAllTask(bn.BackgroundTaskThread):
 
     def run(self) -> None:
         try:
+            if self.config is None:
+                self.config = _config(self.bv)
+                _log_notes(self.config)
             functions = self._functions()
+            if self.cancelled:
+                self.was_cancelled = True
+                functions = []
             total = len(functions)
             summaries: Dict[int, FunctionSummary] = {}
             context = adapter.undo_group(self.bv) if self.apply else contextlib.nullcontext()
@@ -1074,7 +1087,6 @@ def _start_all(
         _RUNNING.add(key)
     try:
         settings = bn.Settings()
-        config = _config(bv)
         skip_library = _setting_bool(settings, SETTING_SKIP_LIBRARY, True, bv)
         if apply and confirm and _setting_bool(settings, SETTING_CONFIRM_ALL, True, bv) and _ui_enabled():
             candidates = list(bv.functions) if functions is None else list(functions)
@@ -1089,9 +1101,9 @@ def _start_all(
                 with _RUNNING_LOCK:
                     _RUNNING.discard(key)
                 return False
-        _log_notes(config)
         sweeps = _setting_int(settings, SETTING_SWEEPS, 1, bv)
-        RenameAllTask(bv, config, apply=apply, sweeps=sweeps, skip_library=skip_library, functions=functions,
+        # the configuration (signature file I/O and parsing) is built inside the background task
+        RenameAllTask(bv, None, apply=apply, sweeps=sweeps, skip_library=skip_library, functions=functions,
                       scope=scope, quiet=quiet, auto_run=auto_run, running_key=key).start()
         return True
     except BaseException:

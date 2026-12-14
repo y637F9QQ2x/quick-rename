@@ -42,6 +42,7 @@ from .core.models import (
     MAX_ARGS,
     MAX_DEPTH,
     MAX_NAME_LENGTH,
+    MAX_NODES,
     MAX_STRING_LENGTH,
     MAX_TYPE_LENGTH,
     MAX_VARS,
@@ -120,6 +121,8 @@ LEGACY_AUTO_RUN_KEY = "quick_rename.autoRan"
 
 NODE_BUDGET = 500_000
 """Most model nodes built for one function; larger functions are truncated."""
+_STOP_POLL = 256
+"""Statements converted between two cancellation polls."""
 STMT_BUDGET = 100_000
 EXPR_DEPTH_LIMIT = MAX_DEPTH - 16
 """Expressions nested deeper than this are replaced by an opaque constant."""
@@ -404,8 +407,11 @@ class _Converter:
         stmt_budget: int,
         improve_auto_names: bool = False,
         records: Optional[Mapping[str, List[Any]]] = None,
+        should_stop: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.func = func
+        self.should_stop = should_stop
+        self.stopped = False  # should_stop asked to end the conversion early
         self.bv = _safe(lambda: func.view)
         self.arch = _safe_str(lambda: func.arch.name)[:64]
         self.use_types = use_types
@@ -425,6 +431,7 @@ class _Converter:
         self._parameters_read = False
         self.stmts: List[Node] = []
         self.nodes = 0
+        self.model_nodes = 0  # nodes of the emitted statements, kept within the model's MAX_NODES
         self.truncated = False  # a budget (nodes, statements, variables) stopped the conversion
         self.unreadable = 0
         self.shared_names = 0
@@ -546,14 +553,21 @@ class _Converter:
     def _emit(self, node: Optional[Node]) -> None:
         if node is None:
             return
-        if len(self.stmts) >= self.stmt_budget:
+        if len(self.stmts) >= self.stmt_budget or self.model_nodes + node.size > MAX_NODES:
+            # NODE_BUDGET counts expr() calls only; Assign, store and callee nodes come on top
             self.truncated = True
             return
+        self.model_nodes += node.size
         self.stmts.append(node)
 
     def convert(self, root: Any) -> None:
         stack: List[Tuple[str, Any]] = [("stmt", root)]
+        steps = 0
         while stack and not self.truncated:
+            steps += 1
+            if self.should_stop is not None and steps % _STOP_POLL == 0 and self.should_stop():
+                self.stopped = self.truncated = True
+                break
             kind, item = stack.pop()
             if item is None:
                 continue
@@ -841,7 +855,8 @@ class _Converter:
             member = self._field_name(core, deref=deref)
             if member and not is_auto_field_name(member) and _QUALIFIED_NAME.match(member):
                 owner = self._struct_name(core, deref=deref)
-                target = f"{owner}::{member}" if owner else member
+                # a qualified name over MAX_NAME_LENGTH would make Call() reject the statement
+                target = f"{owner}::{member}" if owner and len(owner) + 2 + len(member) <= MAX_NAME_LENGTH else member
         if not self.use_types or function_type is None:
             return target, None, callee
         key = target or self._type_key(function_type)
@@ -966,7 +981,8 @@ def _hlil_root(func: Any) -> Any:
     return root
 
 
-def _converter(func: Any, *, use_binary_types: bool, improve_auto_names: bool, node_budget: int, stmt_budget: int) -> _Converter:
+def _converter(func: Any, *, use_binary_types: bool, improve_auto_names: bool, node_budget: int, stmt_budget: int,
+               should_stop: Optional[Callable[[], bool]] = None) -> _Converter:
     converter = _Converter(
         func,
         use_types=use_binary_types,
@@ -974,6 +990,7 @@ def _converter(func: Any, *, use_binary_types: bool, improve_auto_names: bool, n
         stmt_budget=stmt_budget,
         improve_auto_names=improve_auto_names,
         records=recorded_names(func),
+        should_stop=should_stop,
     )
     return converter
 
@@ -985,12 +1002,17 @@ def build_model(
     improve_auto_names: bool = False,
     node_budget: int = NODE_BUDGET,
     stmt_budget: int = STMT_BUDGET,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> ModelBuild:
-    """The model of ``func`` built from its HLIL.  Raises :class:`AdapterError` without HLIL."""
+    """The model of ``func`` built from its HLIL.  Raises :class:`AdapterError` without HLIL.
+
+    ``should_stop`` is polled during the conversion; once it returns True the
+    model is truncated where the conversion stood.
+    """
     root = _hlil_root(func)
     converter = _converter(
         func, use_binary_types=use_binary_types, improve_auto_names=improve_auto_names,
-        node_budget=node_budget, stmt_budget=stmt_budget,
+        node_budget=node_budget, stmt_budget=stmt_budget, should_stop=should_stop,
     )
     params = []
     for bn_var in _list(_safe(lambda: func.parameter_vars), MAX_VARS):
@@ -1033,8 +1055,11 @@ def line_variables(func: Any, instr: Any) -> Set[str]:
         condition = _safe(lambda: instr.condition) if "condition" in _CONTROL_FIELDS[op] else None
         node = converter._guarded(lambda: converter.expr(condition, 1)) if condition is not None else None
     elif op == "HLIL_RET":
-        values = [converter.expr(value, 2) for value in _list(_safe(lambda: instr.src), MAX_ARGS)]
-        node = _fold("ret", values) if values else None
+        def returned() -> Optional[Node]:
+            values = [converter.expr(value, 2) for value in _list(_safe(lambda: instr.src), MAX_ARGS)]
+            return _fold("ret", values) if values else None
+
+        node = converter._guarded(returned)
     else:
         node = converter._guarded(lambda: converter.statement(instr))
     if node is None:
@@ -1419,7 +1444,9 @@ def _learned_signature(label: str, model: FuncModel, result: RenameResult) -> Op
     named = 0
     for var in model.params:
         name = mapping.get(var.name, var.name)
-        if is_identifier(name) and len(name) <= 256 and not is_auto_name(name, model.arch):
+        # this/self name the object, not the caller's argument: _Converter._signature drops them too
+        if (is_identifier(name) and len(name) <= 256 and name not in _IGNORED_PARAMETER_NAMES
+                and not is_auto_name(name, model.arch)):
             params.append(Param(name, ""))
             named += 1
         else:
@@ -1439,6 +1466,7 @@ def process_function(
     apply: bool,
     learned: Optional[Dict[str, Signature]] = None,
     only: Optional[Collection[str]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> FunctionOutcome:
     """Build the model of ``func``, run the engine and, with ``apply``, write the names back.
 
@@ -1446,12 +1474,15 @@ def process_function(
     run over many functions (callees first); it is read for the calls of
     ``func`` and updated with ``func``'s own.  ``only`` limits the names written
     to those of the listed variables.  The caller groups the writes into an undo
-    step (see :func:`undo_group`).
+    step (see :func:`undo_group`).  ``should_stop`` (a cancellation poll) is
+    checked while the model is built and the rules run; once it returns True
+    nothing is written and the outcome is partial.
     """
     address = _safe(lambda: int(func.start))
     outcome = FunctionOutcome(function_label(func), address if isinstance(address, int) else None)
     try:
-        build = build_model(func, use_binary_types=config.use_binary_types, improve_auto_names=config.improve_auto_names)
+        build = build_model(func, use_binary_types=config.use_binary_types, improve_auto_names=config.improve_auto_names,
+                            should_stop=should_stop)
     except AnalysisSkippedError as exc:
         outcome.notes.append(str(exc))
         outcome.analysis_skipped = True
@@ -1466,8 +1497,11 @@ def process_function(
     if learned:
         targets = {call.target for call in build.model.calls() if call.target}
         binary += [learned[target] for target in sorted(targets) if target in learned]
-    result = config.engine(config.database(binary)).run(build.model)
+    result = config.engine(config.database(binary)).run(build.model, should_stop=should_stop)
     outcome.result = result
+    if should_stop is not None and should_stop():
+        outcome.notes.append("cancelled")
+        return outcome
     if result.errors:
         outcome.notes.append(f"{len(result.errors)} rule error(s)")
     outcome.learned = _learned_signature(outcome.function, build.model, result)
@@ -1480,10 +1514,12 @@ def process_function(
     return outcome
 
 
-def call_order(functions: Iterable[Any]) -> List[Any]:
+def call_order(functions: Iterable[Any], should_stop: Optional[Callable[[], bool]] = None) -> List[Any]:
     """``functions`` with every function after the functions it calls (cycles are broken).
 
     The order is deterministic: roots and callees are visited by address.
+    ``should_stop`` is polled before each function's callees are read; once it
+    returns True the functions come back in their original order.
     """
     items = list(functions)
     by_start: Dict[int, Any] = {}
@@ -1492,29 +1528,37 @@ def call_order(functions: Iterable[Any]) -> List[Any]:
         if isinstance(start, int) and start not in by_start:
             by_start[start] = func
 
+    class _Stopped(Exception):
+        pass
+
     def callees(func: Any) -> Iterator[Any]:
+        if should_stop is not None and should_stop():
+            raise _Stopped
         starts = sorted({start for start in (_safe(lambda: int(callee.start)) for callee in _list(_safe(lambda: func.callees), 4096))
                          if isinstance(start, int) and start in by_start})
         return (by_start[start] for start in starts)
 
     seen: Set[int] = set()
     order: List[Any] = []
-    for start in sorted(by_start):
-        if start in seen:
-            continue
-        seen.add(start)
-        stack = [(by_start[start], callees(by_start[start]))]
-        while stack:
-            node, children = stack[-1]
-            for child in children:
-                child_start = int(child.start)
-                if child_start not in seen:
-                    seen.add(child_start)
-                    stack.append((child, callees(child)))
-                    break
-            else:
-                stack.pop()
-                order.append(node)
+    try:
+        for start in sorted(by_start):
+            if start in seen:
+                continue
+            seen.add(start)
+            stack = [(by_start[start], callees(by_start[start]))]
+            while stack:
+                node, children = stack[-1]
+                for child in children:
+                    child_start = int(child.start)
+                    if child_start not in seen:
+                        seen.add(child_start)
+                        stack.append((child, callees(child)))
+                        break
+                else:
+                    stack.pop()
+                    order.append(node)
+    except _Stopped:
+        return items
     listed = {id(func) for func in order}
     order.extend(func for func in items if id(func) not in listed)
     return order

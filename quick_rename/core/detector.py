@@ -246,6 +246,23 @@ def _is_register_name(name: str, registers: frozenset[str]) -> bool:
     return False
 
 
+# AVX-512 mask registers: real registers, but also common human names (MurmurHash's k1).
+_MASK_REGISTERS = frozenset(f"k{index}" for index in range(8))
+
+
+def _is_other_register_name(name: str, registers: frozenset[str]) -> bool:
+    """``R`` or ``R_N`` for a register ``R`` that is not the variable's own storage.
+
+    Binary Ninja names a register variable after its own register (``rax``,
+    ``rax_1``), never with digits appended directly (``RN``); ``s1``, ``c2`` or
+    ``k1`` held in another register is a name from debug information or a prototype.
+    """
+    if name in registers:
+        return name not in _AMBIGUOUS and name not in _MASK_REGISTERS
+    head, separator, tail = name.rpartition("_")
+    return bool(separator) and _ascii_digits(tail) and head in registers
+
+
 def is_auto_name(name: object, arch: object = "") -> bool:
     """True when ``name`` looks like a name Binary Ninja generated for ``arch``.
 
@@ -389,14 +406,14 @@ def classify_variable(
         return True
     if source == SOURCE_REGISTER:
         own = frozenset(storage_registers)
-        if user_defined is True:
-            registers = own
-        else:
-            registers = own | frozenset(arch_registers)
-            if normalize_arch(arch):
-                registers = registers | register_names(arch)
-        if registers and _is_register_name(name, registers):
+        if own and _is_register_name(name, own):
             return True
+        if user_defined is not True:
+            others = frozenset(arch_registers)
+            if normalize_arch(arch):
+                others = others | register_names(arch)
+            if others and _is_other_register_name(name, others):
+                return True
     if user_defined is True:
         return False
     return bool(improve_auto_names and user_defined is False)

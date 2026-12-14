@@ -133,19 +133,27 @@ class RenameEngine:
     def rules(self) -> Tuple[object, ...]:
         return self._rules
 
-    def run(self, func: FuncModel) -> RenameResult:
+    def run(self, func: FuncModel, *, should_stop: Optional[Callable[[], bool]] = None) -> RenameResult:
+        """The renames for ``func``.
+
+        ``should_stop`` is polled before every rule; once it returns True the run
+        ends early with a partial, non-converged result.
+        """
         if not isinstance(func, FuncModel):
             raise TypeError("RenameEngine.run expects a FuncModel")
-        return _Run(func, [rule for rule in self._rules if bool(getattr(rule, "enabled", True))], self.max_passes).run()
+        rules = [rule for rule in self._rules if bool(getattr(rule, "enabled", True))]
+        return _Run(func, rules, self.max_passes, should_stop).run()
 
 
 class _Run:
     """State of one engine run.  Variables are identified by their name in the input model."""
 
-    def __init__(self, func: FuncModel, rules: List[object], max_passes: int) -> None:
+    def __init__(self, func: FuncModel, rules: List[object], max_passes: int,
+                 should_stop: Optional[Callable[[], bool]] = None) -> None:
         self.base = func.normalized()
         self.rules = rules
         self.max_passes = max_passes
+        self.should_stop = should_stop
         self.arch = func.arch
         table = self.base.table()
         self.order: List[str] = list(table)
@@ -326,12 +334,18 @@ class _Run:
         passes = 0
         converged = False
         if any(self.auto.values()) and self.rules:
+            stopped = False
             while passes < self.max_passes:
                 passes += 1
                 changed = False
                 for rule in self.rules:
+                    if self.should_stop is not None and self.should_stop():
+                        stopped = True
+                        break
                     if self._apply_rule(rule):
                         changed = True
+                if stopped:
+                    break
                 if changed and passes < self.max_passes:
                     # the new names may lead a rule to a better name in the next pass, where the
                     # rules propose their fallbacks again: hold them back until a pass is quiet

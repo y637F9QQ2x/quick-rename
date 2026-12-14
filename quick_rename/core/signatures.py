@@ -341,6 +341,10 @@ _TOKEN = re.compile(
     re.VERBOSE | re.DOTALL | re.ASCII,
 )
 
+# characters that may change where a preprocessor directive's line ends
+_DIRECTIVE_STOP = re.compile(r"[\n/\"']")
+_DIRECTIVE_LITERAL = re.compile(r"\"(?:[^\"\\\n]|\\.)*\"?|'(?:[^'\\\n]|\\.)*'?")
+
 
 def _tokenize(text: str, *, lenient: bool = False) -> Tuple[List[_Token], List[_Token], Optional[int]]:
     """Tokens of ``text``, the error tokens among them and the line where reading stopped early.
@@ -398,9 +402,41 @@ def _tokenize(text: str, *, lenient: bool = False) -> Tuple[List[_Token], List[_
         elif kind == "punct" and value == "#" and not line_has_token:
             # preprocessor directive: skip to the end of the line, honouring continuations
             scan = end
+            unclosed: Optional[_Token] = None  # a block comment the directive opens and never closes
             while True:
-                newline = text.find("\n", scan)
-                if newline < 0:
+                # the line ends at the first newline outside a block comment (which the directive
+                # may open and close lines later), a line comment's text or a quoted literal
+                newline = -1
+                index = scan
+                while True:
+                    stop = _DIRECTIVE_STOP.search(text, index)
+                    if stop is None:
+                        break
+                    index = stop.start()
+                    char = text[index]
+                    if char == "\n":
+                        newline = index
+                        break
+                    if text.startswith("/*", index):
+                        close = text.find("*/", index + 2)
+                        if close < 0:
+                            unclosed = _Token("error", "unterminated comment", line, index - line_start + 1)
+                            break
+                        inner = text.count("\n", index, close)
+                        if inner:
+                            line += inner
+                            line_start = text.rfind("\n", index, close) + 1
+                        index = close + 2
+                    elif text.startswith("//", index):
+                        index = text.find("\n", index)
+                        if index < 0:
+                            break
+                    elif char in "\"'":
+                        literal = _DIRECTIVE_LITERAL.match(text, index)
+                        index = literal.end() if literal is not None else index + 1
+                    else:
+                        index += 1
+                if newline < 0 or unclosed is not None:
                     end = length
                     break
                 if newline > 0 and text[newline - 1] == "\\" or (
@@ -411,6 +447,11 @@ def _tokenize(text: str, *, lenient: bool = False) -> Tuple[List[_Token], List[_
                     scan = newline + 1
                     continue
                 end = newline
+                break
+            if unclosed is not None:
+                # reported like an unterminated comment outside a directive: reading stops here
+                tokens.append(unclosed)
+                errors.append(unclosed)
                 break
         elif kind in ("ws", "lcomment"):
             pass
@@ -515,14 +556,43 @@ def _check_balance(tokens: Sequence[_Token]) -> None:
         raise _StatementError(f"unclosed {stack[-1].value!r}", stack[-1])
 
 
-def _drop_attributes(tokens: List[_Token]) -> List[_Token]:
-    """Remove __attribute__((...)), __declspec(...), [[...]] and SAL annotations."""
+def _sal_name_index(tokens: Sequence[_Token]) -> Optional[int]:
+    """Index of a SAL-looking identifier that heads the statement's last top-level parameter list.
+
+    Such an identifier, with something (the return type) before it, is the
+    declared function's name rather than an annotation (``void _Init_(int)``).
+    """
+    depth = 0
+    candidate: Optional[int] = None
+    for index, token in enumerate(tokens):
+        if token.kind != "punct":
+            continue
+        if token.value in ("(", "[", "{"):
+            if token.value == "(" and depth == 0:
+                previous = tokens[index - 1] if index > 1 else None
+                candidate = (
+                    index - 1
+                    if previous is not None and previous.kind == "ident" and previous.value not in _ATTRIBUTE_WORDS
+                    and _SAL.match(previous.value)
+                    else None
+                )
+            depth += 1
+        elif token.value in (")", "]", "}"):
+            depth -= 1
+    return candidate
+
+
+def _drop_attributes(tokens: List[_Token], *, keep: Optional[int] = None) -> List[_Token]:
+    """Remove __attribute__((...)), __declspec(...), [[...]] and SAL annotations.
+
+    The token at index ``keep`` stays even when it looks like an annotation.
+    """
     out: List[_Token] = []
     index = 0
     count = len(tokens)
     while index < count:
         token = tokens[index]
-        if token.kind == "ident" and (token.value in _ATTRIBUTE_WORDS or _SAL.match(token.value)):
+        if index != keep and token.kind == "ident" and (token.value in _ATTRIBUTE_WORDS or _SAL.match(token.value)):
             index += 1
             if index < count and _is_punct(tokens[index], "("):
                 index = _matching(tokens, index) + 1
@@ -738,13 +808,13 @@ def _parse_params(tokens: List[_Token], open_token: _Token) -> Tuple[Tuple[Param
     return tuple(params), variadic
 
 
-def _find_name(tokens: Sequence[_Token]) -> Optional[int]:
+def _find_name(tokens: Sequence[_Token], *, allow_sal: bool = False) -> Optional[int]:
     """Index of the function name: an identifier followed by a parameter list."""
     for index in range(len(tokens) - 1):
         token = tokens[index]
         if token.kind != "ident" or not _is_punct(tokens[index + 1], "("):
             continue
-        if token.value in _NOT_A_NAME or _SAL.match(token.value):
+        if token.value in _NOT_A_NAME or (not allow_sal and _SAL.match(token.value)):
             continue
         if index > 0 and tokens[index - 1].kind == "punct" and tokens[index - 1].value in ("~", ".", "->"):
             continue
@@ -766,17 +836,33 @@ def _parse_statement(tokens: List[_Token]) -> Optional[Signature]:
     if not tokens:
         return None
     _check_balance(tokens)
-    tokens = _drop_attributes(tokens)
-    # extern "C" linkage specifications are the only strings a prototype may contain
-    tokens = [
-        token
-        for index, token in enumerate(tokens)
-        if not (token.kind == "string" and index > 0 and tokens[index - 1].kind == "ident" and tokens[index - 1].value == "extern")
-    ]
-    if not tokens or (tokens[0].kind == "ident" and tokens[0].value in _SKIPPED_STATEMENTS):
+    raw = tokens
+
+    def prepare(keep: Optional[int]) -> Optional[List[_Token]]:
+        dropped = _drop_attributes(raw, keep=keep)
+        # extern "C" linkage specifications are the only strings a prototype may contain
+        dropped = [
+            token
+            for index, token in enumerate(dropped)
+            if not (token.kind == "string" and index > 0 and dropped[index - 1].kind == "ident" and dropped[index - 1].value == "extern")
+        ]
+        if not dropped or (dropped[0].kind == "ident" and dropped[0].value in _SKIPPED_STATEMENTS):
+            return None
+        return _merge_qualified(dropped)
+
+    prepared = prepare(None)
+    if prepared is None:
         return None
-    tokens = _merge_qualified(tokens)
+    tokens = prepared
     index = _find_name(tokens)
+    if index is None:
+        # a function whose name looks like a SAL annotation (_Init_, __out_of_memory)
+        keep = _sal_name_index(raw)
+        prepared = prepare(keep) if keep is not None else None
+        if prepared is None:
+            return None
+        tokens = prepared
+        index = _find_name(tokens, allow_sal=True)
     if index is None:
         return None
     name_token = tokens[index]
