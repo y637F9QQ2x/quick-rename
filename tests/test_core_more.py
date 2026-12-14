@@ -382,7 +382,8 @@ def test_decode_wide_string():
         ("Привет".encode("utf-16-le") + b"\x00\x00", "Привет"),
         ("こんにちは".encode("utf-16-le") + b"\x00\x00", "こんにちは"),
         ("Grüße".encode("utf-16-le") + b"\x00\x00", "Grüße"),  # Latin-1 range: zero high bytes
-        ("Привет — мир".encode("utf-16-le") + b"\x00\x00", "Привет — мир"),  # punctuation belongs to no script
+        ("Привет - мир".encode("utf-16-le") + b"\x00\x00", "Привет - мир"),  # punctuation belongs to no script
+        ("«Привет» мир".encode("utf-16-le") + b"\x00\x00", "«Привет» мир"),  # non-ASCII punctuation too
     ],
 )
 def test_decode_c_string_accepts_wide_text_in_any_script(data, text):
