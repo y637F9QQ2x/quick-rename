@@ -8,7 +8,10 @@ reference for the Windows API).  No header file and no documentation text is
 copied.  The two undocumented loader functions ``LdrGetProcedureAddress`` and
 ``GetProcAddressForCaller`` use the parameter names of the documented
 ``GetProcAddress`` and plain descriptive words.  Windows functions are listed
-under their ``W`` name; lookups also find the ``A`` variant.  A ``-> name``
+under their ``W`` name; lookups also find the ``A`` variant.  kernel32's
+unsuffixed ``lstr*`` exports (``lstrcpy`` is ``lstrcpyA``) are listed on their
+own, and a native routine listed in one of its ``Nt``/``Zw`` forms is also
+found under the other.  A ``-> name``
 annotation gives the name used for a variable that receives the return value;
 ``-> =param`` says that the function returns that parameter (``strcpy``
 returns ``dest``).  The ``-> ...`` annotations are this plugin's own.
@@ -340,6 +343,11 @@ int _stricmp(const char *string1, const char *string2) -> cmp;
 int _strnicmp(const char *string1, const char *string2, size_t count) -> cmp;
 int _wcsicmp(const wchar_t *string1, const wchar_t *string2) -> cmp;
 int _wcsnicmp(const wchar_t *string1, const wchar_t *string2, size_t count) -> cmp;
+int _strcmpi(const char *string1, const char *string2) -> cmp;
+int stricmp(const char *string1, const char *string2) -> cmp;
+int wcsicmp(const wchar_t *string1, const wchar_t *string2) -> cmp;
+errno_t fopen_s(FILE **pFile, const char *filename, const char *mode) -> err;
+errno_t _wfopen_s(FILE **pFile, const wchar_t *filename, const wchar_t *mode) -> err;
 FILE *_wfopen(const wchar_t *filename, const wchar_t *mode) -> fp;
 FILE *_popen(const char *command, const char *mode) -> fp;
 FILE *_wpopen(const wchar_t *command, const wchar_t *mode) -> fp;
@@ -437,6 +445,12 @@ LPWSTR lstrcpynW(LPWSTR lpString1, LPCWSTR lpString2, int iMaxLength) -> =lpStri
 LPWSTR lstrcatW(LPWSTR lpString1, LPCWSTR lpString2) -> =lpString1;
 int lstrcmpW(LPCWSTR lpString1, LPCWSTR lpString2) -> cmp;
 int lstrcmpiW(LPCWSTR lpString1, LPCWSTR lpString2) -> cmp;
+int lstrlen(LPCSTR lpString) -> len;
+LPSTR lstrcpy(LPSTR lpString1, LPCSTR lpString2) -> =lpString1;
+LPSTR lstrcpyn(LPSTR lpString1, LPCSTR lpString2, int iMaxLength) -> =lpString1;
+LPSTR lstrcat(LPSTR lpString1, LPCSTR lpString2) -> =lpString1;
+int lstrcmp(LPCSTR lpString1, LPCSTR lpString2) -> cmp;
+int lstrcmpi(LPCSTR lpString1, LPCSTR lpString2) -> cmp;
 int MultiByteToWideChar(UINT CodePage, DWORD dwFlags, LPCCH lpMultiByteStr, int cbMultiByte, LPWSTR lpWideCharStr, int cchWideChar) -> len;
 int WideCharToMultiByte(UINT CodePage, DWORD dwFlags, LPCWCH lpWideCharStr, int cchWideChar, LPSTR lpMultiByteStr, int cbMultiByte, LPCCH lpDefaultChar, LPBOOL lpUsedDefaultChar) -> len;
 int wsprintfW(LPWSTR lpOut, LPCWSTR lpFmt, ...) -> len;
@@ -563,6 +577,14 @@ BOOL CryptEncrypt(HCRYPTKEY hKey, HCRYPTHASH hHash, BOOL Final, DWORD dwFlags, B
 BOOL CryptDecrypt(HCRYPTKEY hKey, HCRYPTHASH hHash, BOOL Final, DWORD dwFlags, BYTE *pbData, DWORD *pdwDataLen) -> ok;
 BOOL CryptGenRandom(HCRYPTPROV hProv, DWORD dwLen, BYTE *pbBuffer) -> ok;
 BOOL CryptReleaseContext(HCRYPTPROV hProv, DWORD dwFlags);
+BOOL StartServiceCtrlDispatcherW(const SERVICE_TABLE_ENTRYW *lpServiceStartTable) -> ok;
+SERVICE_STATUS_HANDLE RegisterServiceCtrlHandlerExW(LPCWSTR lpServiceName, LPHANDLER_FUNCTION_EX lpHandlerProc, LPVOID lpContext) -> hServiceStatus;
+BOOL SetServiceStatus(SERVICE_STATUS_HANDLE hServiceStatus, LPSERVICE_STATUS lpServiceStatus) -> ok;
+NTSTATUS BCryptOpenAlgorithmProvider(BCRYPT_ALG_HANDLE *phAlgorithm, LPCWSTR pszAlgId, LPCWSTR pszImplementation, ULONG dwFlags) -> status;
+NTSTATUS BCryptGenRandom(BCRYPT_ALG_HANDLE hAlgorithm, PUCHAR pbBuffer, ULONG cbBuffer, ULONG dwFlags) -> status;
+NTSTATUS BCryptEncrypt(BCRYPT_KEY_HANDLE hKey, PUCHAR pbInput, ULONG cbInput, VOID *pPaddingInfo, PUCHAR pbIV, ULONG cbIV, PUCHAR pbOutput, ULONG cbOutput, ULONG *pcbResult, ULONG dwFlags) -> status;
+NTSTATUS BCryptDecrypt(BCRYPT_KEY_HANDLE hKey, PUCHAR pbInput, ULONG cbInput, VOID *pPaddingInfo, PUCHAR pbIV, ULONG cbIV, PUCHAR pbOutput, ULONG cbOutput, ULONG *pcbResult, ULONG dwFlags) -> status;
+NTSTATUS BCryptImportKeyPair(BCRYPT_ALG_HANDLE hAlgorithm, BCRYPT_KEY_HANDLE hImportKey, LPCWSTR pszBlobType, BCRYPT_KEY_HANDLE *phKey, PUCHAR pbInput, ULONG cbInput, ULONG dwFlags) -> status;
 
 /* Windows: networking */
 int WSAStartup(WORD wVersionRequested, LPWSADATA lpWSAData) -> err;
@@ -583,6 +605,7 @@ HRESULT URLDownloadToFileW(LPUNKNOWN pCaller, LPCWSTR szURL, LPCWSTR szFileName,
 HINTERNET WinHttpOpen(LPCWSTR pszAgentW, DWORD dwAccessType, LPCWSTR pszProxyW, LPCWSTR pszProxyBypassW, DWORD dwFlags) -> hSession;
 HINTERNET WinHttpConnect(HINTERNET hSession, LPCWSTR pswzServerName, INTERNET_PORT nServerPort, DWORD dwReserved) -> hConnect;
 HINTERNET WinHttpOpenRequest(HINTERNET hConnect, LPCWSTR pwszVerb, LPCWSTR pwszObjectName, LPCWSTR pwszVersion, LPCWSTR pwszReferrer, LPCWSTR *ppwszAcceptTypes, DWORD dwFlags) -> hRequest;
+BOOL WinHttpReadData(HINTERNET hRequest, LPVOID lpBuffer, DWORD dwNumberOfBytesToRead, LPDWORD lpdwNumberOfBytesRead) -> ok;
 
 /* Windows: COM, shell, native API, kernel */
 HRESULT CoInitialize(LPVOID pvReserved) -> hr;
@@ -593,6 +616,13 @@ LPVOID CoTaskMemAlloc(SIZE_T cb) -> mem;
 void CoTaskMemFree(LPVOID pv);
 HRESULT SHGetFolderPathW(HWND hwnd, int csidl, HANDLE hToken, DWORD dwFlags, LPWSTR pszPath) -> hr;
 HRESULT SHGetKnownFolderPath(REFKNOWNFOLDERID rfid, DWORD dwFlags, HANDLE hToken, PWSTR *ppszPath) -> hr;
+LPWSTR PathCombineW(LPWSTR pszDest, LPCWSTR pszDir, LPCWSTR pszFile) -> =pszDest;
+BOOL PathFileExistsW(LPCWSTR pszPath) -> exists;
+PCWSTR StrStrIW(PCWSTR pszFirst, PCWSTR pszSrch) -> found;
+BSTR SysAllocString(const OLECHAR *psz) -> bstr;
+void SysFreeString(BSTR bstrString);
+void VariantInit(VARIANTARG *pvarg);
+HRESULT VariantClear(VARIANTARG *pvarg) -> hr;
 NTSTATUS NtQueryInformationProcess(HANDLE ProcessHandle, PROCESSINFOCLASS ProcessInformationClass, PVOID ProcessInformation, ULONG ProcessInformationLength, PULONG ReturnLength) -> status;
 NTSTATUS NtQuerySystemInformation(SYSTEM_INFORMATION_CLASS SystemInformationClass, PVOID SystemInformation, ULONG SystemInformationLength, PULONG ReturnLength) -> status;
 NTSTATUS NtAllocateVirtualMemory(HANDLE ProcessHandle, PVOID *BaseAddress, ULONG_PTR ZeroBits, PSIZE_T RegionSize, ULONG AllocationType, ULONG Protect) -> status;
@@ -612,10 +642,27 @@ NTSTATUS IoDeleteSymbolicLink(PUNICODE_STRING SymbolicLinkName) -> status;
 void IofCompleteRequest(PIRP Irp, CCHAR PriorityBoost);
 NTSTATUS ZwOpenKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes) -> status;
 NTSTATUS ZwClose(HANDLE Handle) -> status;
+NTSTATUS ZwCreateKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes, ULONG TitleIndex, PUNICODE_STRING Class, ULONG CreateOptions, PULONG Disposition) -> status;
+NTSTATUS ZwQueryValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueName, KEY_VALUE_INFORMATION_CLASS KeyValueInformationClass, PVOID KeyValueInformation, ULONG Length, PULONG ResultLength) -> status;
+NTSTATUS ZwSetValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueName, ULONG TitleIndex, ULONG Type, PVOID Data, ULONG DataSize) -> status;
+NTSTATUS ZwQueryInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length, FILE_INFORMATION_CLASS FileInformationClass) -> status;
+NTSTATUS NtOpenProcess(PHANDLE ProcessHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes, PCLIENT_ID ClientId) -> status;
+NTSTATUS NtCreateSection(PHANDLE SectionHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes, PLARGE_INTEGER MaximumSize, ULONG SectionPageProtection, ULONG AllocationAttributes, HANDLE FileHandle) -> status;
+NTSTATUS NtMapViewOfSection(HANDLE SectionHandle, HANDLE ProcessHandle, PVOID *BaseAddress, ULONG_PTR ZeroBits, SIZE_T CommitSize, PLARGE_INTEGER SectionOffset, PSIZE_T ViewSize, SECTION_INHERIT InheritDisposition, ULONG AllocationType, ULONG Win32Protect) -> status;
+NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, ACCESS_MASK DesiredAccess, POBJECT_TYPE ObjectType, KPROCESSOR_MODE AccessMode, PVOID *Object, POBJECT_HANDLE_INFORMATION HandleInformation) -> status;
+LONG_PTR ObfDereferenceObject(PVOID Object);
+PMDL IoAllocateMdl(PVOID VirtualAddress, ULONG Length, BOOLEAN SecondaryBuffer, BOOLEAN ChargeQuota, PIRP Irp) -> mdl;
+PVOID MmMapLockedPagesSpecifyCache(PMDL MemoryDescriptorList, KPROCESSOR_MODE AccessMode, MEMORY_CACHING_TYPE CacheType, PVOID RequestedAddress, ULONG BugCheckOnFailure, ULONG Priority) -> mappedAddress;
+void KeInitializeEvent(PRKEVENT Event, EVENT_TYPE Type, BOOLEAN State);
+NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON WaitReason, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout) -> status;
+PVOID ExAllocatePool(POOL_TYPE PoolType, SIZE_T NumberOfBytes) -> mem;
 NTSTATUS PsCreateSystemThread(PHANDLE ThreadHandle, ULONG DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes, HANDLE ProcessHandle, PCLIENT_ID ClientId, PKSTART_ROUTINE StartRoutine, PVOID StartContext) -> status;
 NTSTATUS PsLookupProcessByProcessId(HANDLE ProcessId, PEPROCESS *Process) -> status;
 ULONG DbgPrint(PCSTR Format, ...);
 PVOID MmGetSystemRoutineAddress(PUNICODE_STRING SystemRoutineName);
+PVOID RtlFindExportedRoutineByName(PVOID ImageBase, PCSTR RoutineName);
+PVOID FltGetRoutineAddress(PCSTR FltMgrRoutineName);
+PVOID NdisGetRoutineAddress(PNDIS_STRING NdisRoutineName);
 NTSTATUS LdrGetProcedureAddress(PVOID hModule, PANSI_STRING lpProcName, ULONG Ordinal, PVOID *lpProcAddress) -> status;
 NTSTATUS RtlStringCchCopyW(NTSTRSAFE_PWSTR pszDest, size_t cchDest, NTSTRSAFE_PCWSTR pszSrc) -> status;
 NTSTATUS RtlStringCbCopyW(NTSTRSAFE_PWSTR pszDest, size_t cbDest, NTSTRSAFE_PCWSTR pszSrc) -> status;

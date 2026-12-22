@@ -56,6 +56,8 @@ _MAX_RETURN_NAME = 64
 
 _QUALIFIED = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*(?:::[A-Za-z_$][A-Za-z0-9_$]*)*\Z", re.ASCII)
 _FUNCTION_POINTER = re.compile(r"(?:lp|p)fn(?:_(?=[A-Za-z])|(?=[A-Z]))", re.ASCII)
+_NATIVE_PAIR = re.compile(r"(?:Nt|Zw)[A-Z]", re.ASCII)
+"""``NtCreateFile``/``ZwCreateFile``: documented as two entry points of one routine (not ``Ntfs...``)."""
 
 
 # ---------------------------------------------------------------- data model
@@ -141,6 +143,12 @@ def candidate_keys(callee: object) -> Tuple[str, ...]:
 
     >>> candidate_keys("__imp_CreateFileA")
     ('__imp_CreateFileA', 'CreateFileA', 'CreateFile', 'CreateFileW')
+
+    The native API's ``Zw`` and ``Nt`` forms of a routine share one prototype,
+    so the other form is tried last:
+
+    >>> candidate_keys("ZwCreateFile")
+    ('ZwCreateFile', 'NtCreateFile')
     """
     if not isinstance(callee, str):
         return ()
@@ -168,6 +176,9 @@ def candidate_keys(callee: object) -> Tuple[str, ...]:
             stem = key[:-1]
             add(stem)
             add(stem + ("W" if key[-1] == "A" else "A"))
+    for key in list(keys):
+        if strip_decorations(key) == key and _NATIVE_PAIR.match(key):
+            add(("Zw" if key[:2] == "Nt" else "Nt") + key[2:])
     return tuple(keys)
 
 

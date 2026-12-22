@@ -161,6 +161,7 @@ STRING_COPY_FUNCTIONS: Mapping[str, Tuple[int, int]] = MappingProxyType(
         # name: (destination argument, source argument)
         "strcpy": (0, 1), "strncpy": (0, 1), "stpcpy": (0, 1), "stpncpy": (0, 1), "strlcpy": (0, 1),
         "wcscpy": (0, 1), "wcsncpy": (0, 1), "wcslcpy": (0, 1), "lstrcpyW": (0, 1), "lstrcpynW": (0, 1),
+        "lstrcpy": (0, 1), "lstrcpyn": (0, 1),
         "_mbscpy": (0, 1), "_tcscpy": (0, 1), "_tcsncpy": (0, 1), "_tcscpy_s": (0, 2), "_mbscpy_s": (0, 2),
         "strcpy_s": (0, 2), "strncpy_s": (0, 2), "wcscpy_s": (0, 2), "wcsncpy_s": (0, 2),
         "__strcpy_chk": (0, 1), "__strncpy_chk": (0, 1), "__stpcpy_chk": (0, 1),
@@ -191,6 +192,9 @@ RESOLVER_FUNCTIONS: Mapping[str, Tuple[int, int]] = MappingProxyType(
         "dlsym": (1, -1),
         "dlvsym": (1, -1),
         "MmGetSystemRoutineAddress": (0, -1),
+        "RtlFindExportedRoutineByName": (1, -1),
+        "FltGetRoutineAddress": (0, -1),
+        "NdisGetRoutineAddress": (0, -1),
         "LdrGetProcedureAddress": (1, 3),
         "LdrGetProcedureAddressEx": (1, 3),
         "LdrGetProcedureAddressForCaller": (1, 3),
@@ -397,8 +401,10 @@ class StringConstRule:
 class ResolvedImportRule:
     """``x = GetProcAddress(h, "VirtualAlloc")``: name ``x`` ``pfnVirtualAlloc``.
 
-    Also ``dlsym``, ``dlvsym``, ``MmGetSystemRoutineAddress`` and
-    ``LdrGetProcedureAddress`` (whose fourth argument receives the address).
+    Also ``dlsym``, ``dlvsym``, ``MmGetSystemRoutineAddress``,
+    ``RtlFindExportedRoutineByName``, ``FltGetRoutineAddress``,
+    ``NdisGetRoutineAddress`` and ``LdrGetProcedureAddress`` (whose fourth
+    argument receives the address).
     ``prefix`` "" names the variable after the function itself.
     """
 
@@ -502,7 +508,9 @@ class ReturnValueRule:
     None).  A function that returns one of its arguments (``strcpy`` returns
     ``dest``, ``-> =dest`` in a signature) makes ``x`` a copy of that argument
     instead.  Objective-C sends are named after the selector.  Calls of unnamed
-    functions (``sub_401000``) are ignored.
+    functions (``sub_401000``) are ignored unless a signature gives their
+    return name (the Binary Ninja adapter learns one in runs over many
+    functions).
     """
 
     signatures: SignatureDB = field(default=BUILTIN_SIGNATURES, repr=False)

@@ -20,7 +20,7 @@ import os
 import re
 import stat
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 import binaryninja as bn
@@ -60,9 +60,9 @@ from .core.models import (
     Var,
     iter_nodes,
 )
-from .core.naming import is_identifier, strip_decorations
+from .core.naming import callee_base_name, is_identifier, strip_decorations, strip_verb_prefix
 from .core.reader import decode_c_string, decode_wide_string
-from .core.rules import DEFAULT_ENABLED, DEFAULT_RESOLVED_PREFIX, default_rules
+from .core.rules import DEFAULT_ENABLED, DEFAULT_GENERIC_PARAMETER_NAMES, DEFAULT_RESOLVED_PREFIX, default_rules
 from .core.signatures import (
     MAX_DECL_LENGTH,
     MAX_PARAMS,
@@ -129,6 +129,8 @@ EXPR_DEPTH_LIMIT = MAX_DEPTH - 16
 MAX_LIST_ITEMS = 100_000
 MAX_RECORDS = MAX_VARS
 _MAX_REGISTERS = 8192
+_MAX_MEMBERS = 4096
+_MAX_CALLEES = 4096
 _TYPE_KEY_LENGTH = 200
 
 SKIPPED_ANALYSIS = (
@@ -202,18 +204,28 @@ def _clamp(value: Any, bits: int = 64) -> int:
     return number & ((1 << bits) - 1)
 
 
-def _list(value: Any, limit: int = MAX_LIST_ITEMS) -> List[Any]:
+def _capped(value: Any, limit: int = MAX_LIST_ITEMS) -> Tuple[List[Any], bool]:
+    """The first ``limit`` items of ``value`` and whether it had more (an unreadable value reads as empty)."""
     if value is None:
-        return []
+        return [], False
     try:
         items = []
         for index, item in enumerate(value):
             if index >= limit:
-                break
+                return items, True
             items.append(item)
-        return items
+        return items, False
     except Exception:
-        return []
+        return [], False
+
+
+def _list(value: Any, limit: int = MAX_LIST_ITEMS) -> List[Any]:
+    return _capped(value, limit)[0]
+
+
+def _cap_note(what: str, limit: int) -> str:
+    """The report note for a list that was cut at ``limit`` items."""
+    return f"at least {limit + 1} {what} in one list; only the first {limit} were read"
 
 
 def _same(first: Any, second: Any) -> bool:
@@ -281,7 +293,11 @@ def _all_vars(func: Any) -> List[Any]:
     """The function's variables and parameters, each once."""
     found: List[Any] = []
     keys: Set[str] = set()
-    for bn_var in _list(_safe(lambda: func.vars), MAX_VARS) + _list(_safe(lambda: func.parameter_vars), MAX_VARS):
+    variables, cut_vars = _capped(_safe(lambda: func.vars), MAX_VARS)
+    parameters, cut_params = _capped(_safe(lambda: func.parameter_vars), MAX_VARS)
+    if cut_vars or cut_params:
+        log("warn", f"{function_label(func)}: {_cap_note('variables', MAX_VARS)}")
+    for bn_var in variables + parameters:
         key = variable_key(bn_var) or f"id:{id(bn_var)}"
         if key not in keys:
             keys.add(key)
@@ -437,6 +453,45 @@ class _Converter:
         self.shared_names = 0
         self.too_deep = 0  # subexpressions nested deeper than EXPR_DEPTH_LIMIT, each an opaque constant
         self.dropped = 0  # statements that could not be modelled and were skipped
+        self.capped: Dict[str, int] = {}  # lists cut at a limit: what they hold to the limit
+        self.returned: Set[str] = set()  # variables the function returns
+        self.returns_other = False  # some return gives an expression that is neither a variable nor a constant
+
+    def _items(self, value: Any, limit: int, what: str) -> List[Any]:
+        """:func:`_list`, remembering in :attr:`capped` when ``value`` had more than ``limit`` items."""
+        items, cut = _capped(value, limit)
+        if cut:
+            self.capped.setdefault(what, limit)
+        return items
+
+    def cap_notes(self) -> List[str]:
+        return [_cap_note(what, limit) for what, limit in sorted(self.capped.items())]
+
+    def _note_return(self, instr: Any) -> None:
+        """Remember which variable a ``return`` statement returns (casts looked through, constants ignored)."""
+        values = _list(_safe(lambda: instr.src), 2)
+        if not values:
+            return  # a plain return
+        value = values[0] if len(values) == 1 else None
+        for _ in range(8):
+            if _op(value) not in _CAST_OPS:
+                break
+            value = _safe(lambda: value.src)
+        op = _op(value)
+        if op == "HLIL_CONST":
+            return  # error and sentinel paths (return 0) do not decide what the function returns
+        name = _safe_str(lambda: value.var.name)[:MAX_NAME_LENGTH] if op == "HLIL_VAR" else ""
+        if name:
+            self.returned.add(name)
+        else:
+            self.returns_other = True
+
+    @property
+    def returned_variable(self) -> Optional[str]:
+        """The one variable every ``return`` with a non-constant value returns, if there is one."""
+        if self.returns_other or self.truncated or len(self.returned) != 1:
+            return None
+        return next(iter(self.returned))
 
     # ------------------------------------------------------------ variables
 
@@ -466,7 +521,7 @@ class _Converter:
         if self._register_info is None:
             info: Dict[str, str] = {}
             regs = _safe(lambda: self.func.arch.regs)
-            items = _list(_safe(lambda: regs.items()), _MAX_REGISTERS) if regs is not None else []
+            items = self._items(_safe(lambda: regs.items()), _MAX_REGISTERS, "registers") if regs is not None else []
             for item in items:
                 name = _safe_str(lambda: item[0])
                 if name:
@@ -495,7 +550,7 @@ class _Converter:
             type_ = self._resolve(_safe(lambda: self.func.type))
             self._type_params = {
                 _safe_str(lambda: parameter.name)
-                for parameter in _list(_safe(lambda: type_.parameters), MAX_PARAMS)
+                for parameter in self._items(_safe(lambda: type_.parameters), MAX_PARAMS, "prototype parameters")
             } - {""}
         return self._type_params
 
@@ -524,7 +579,7 @@ class _Converter:
         if not self._parameters_read:
             self._parameters_read = True
             raw = _safe(lambda: self.func.parameter_vars)
-            self._parameters = None if raw is None else _list(raw, MAX_VARS)
+            self._parameters = None if raw is None else self._items(raw, MAX_VARS, "parameters")
         if self._parameters is None:
             return None
         for index, parameter in enumerate(self._parameters):
@@ -572,7 +627,7 @@ class _Converter:
             if item is None:
                 continue
             if kind == "list":
-                stack.extend(("stmt", sub) for sub in reversed(_list(item)))
+                stack.extend(("stmt", sub) for sub in reversed(self._items(item, MAX_LIST_ITEMS, "statements")))
                 continue
             if kind == "expr":
                 self._emit(self._guarded(lambda: self.expr(item, 1)))
@@ -591,7 +646,8 @@ class _Converter:
             if op in _IGNORED_STATEMENTS or not op:
                 continue
             if op == "HLIL_RET":
-                stack.extend(("expr", value) for value in reversed(_list(_safe(lambda: item.src))))
+                self._note_return(item)
+                stack.extend(("expr", value) for value in reversed(self._items(_safe(lambda: item.src), MAX_LIST_ITEMS, "returned values")))
                 continue
             if op == "HLIL_JUMP":
                 stack.append(("expr", _safe(lambda: item.dest)))
@@ -625,7 +681,7 @@ class _Converter:
                     return Assign(dst, src)
             return BinOp("store", self.expr(dest, 2), src)
         if op == "HLIL_ASSIGN_UNPACK":
-            dests = _list(_safe(lambda: instr.dest), MAX_ARGS)
+            dests = self._items(_safe(lambda: instr.dest), MAX_ARGS, "unpacked destinations")
             src = self.expr(_safe(lambda: instr.src), 2)
             if dests and _op(dests[0]) == "HLIL_VAR":
                 dst = self.declare(_safe(lambda: dests[0].var))
@@ -688,16 +744,16 @@ class _Converter:
             return UnaryOp("cast", self.expr(instr.src, depth + 1))
         if op in ("HLIL_CALL", "HLIL_TAILCALL"):
             target, signature, callee = self._callee(_safe(lambda: instr.dest))
-            args = [self.expr(param, depth + 1) for param in _list(instr.params, MAX_ARGS)]
+            args = [self.expr(param, depth + 1) for param in self._items(instr.params, MAX_ARGS, "call arguments")]
             if signature is not None and target not in self.signatures:
                 self.signatures[target] = signature
             return Call(target, args, None, callee)
         if op == "HLIL_INTRINSIC":
             name = _safe_str(lambda: instr.intrinsic.name) or _safe_str(lambda: instr.intrinsic)
             target = name[:MAX_NAME_LENGTH] if name.isprintable() else ""
-            return Call(target, [self.expr(param, depth + 1) for param in _list(instr.params, MAX_ARGS)])
+            return Call(target, [self.expr(param, depth + 1) for param in self._items(instr.params, MAX_ARGS, "call arguments")])
         if op == "HLIL_SYSCALL":
-            return Call("", [self.expr(param, depth + 1) for param in _list(instr.params, MAX_ARGS)])
+            return Call("", [self.expr(param, depth + 1) for param in self._items(instr.params, MAX_ARGS, "call arguments")])
         if op == "HLIL_ARRAY_INDEX":
             return BinOp("index", self.expr(instr.src, depth + 1), self.expr(instr.index, depth + 1))
         if op == "HLIL_SPLIT":
@@ -706,11 +762,15 @@ class _Converter:
 
     def _generic(self, instr: Any, op: str, depth: int) -> Node:
         children: List[Any] = []
-        for operand in _list(_safe(lambda: instr.operands, ()), MAX_ARGS):
+        for operand in self._items(_safe(lambda: instr.operands, ()), MAX_ARGS, "operands"):
             if _is_instr(operand):
                 children.append(operand)
             elif isinstance(operand, (list, tuple)):
+                if len(operand) > MAX_ARGS:
+                    self.capped.setdefault("operands", MAX_ARGS)
                 children.extend(item for item in operand[:MAX_ARGS] if _is_instr(item))
+        if len(children) > MAX_ARGS:
+            self.capped.setdefault("operands", MAX_ARGS)
         children = children[:MAX_ARGS]
         name = (op[5:] if op.startswith("HLIL_") else op).lower()[:32] or "op"
         if not children:
@@ -785,7 +845,7 @@ class _Converter:
             type_ = self._resolve(_safe(lambda: type_.target))
         if type_ is None or _type_class(type_) != "StructureTypeClass":
             return ""
-        members = _list(_safe(lambda: type_.members), 4096)
+        members = self._items(_safe(lambda: type_.members), _MAX_MEMBERS, "structure members")
         index = _safe(lambda: instr.member_index)
         offset = _safe(lambda: instr.offset)
         if isinstance(index, int) and 0 <= index < len(members):
@@ -913,7 +973,7 @@ class _Converter:
     def _signature(self, name: str, function_type: Any) -> Optional[Signature]:
         params: List[Param] = []
         named = 0
-        for parameter in _list(_safe(lambda: function_type.parameters), MAX_PARAMS):
+        for parameter in self._items(_safe(lambda: function_type.parameters), MAX_PARAMS, "prototype parameters"):
             param_name: Optional[str] = _safe_str(lambda: parameter.name)
             if (
                 not param_name
@@ -964,6 +1024,8 @@ class ModelBuild:
     """Signatures of called functions found in Binary Ninja's types."""
     truncated: bool
     notes: Tuple[str, ...]
+    returned: Optional[str] = None
+    """The model variable every ``return`` of the function returns (constants aside), when there is one."""
 
 
 def _hlil_root(func: Any) -> Any:
@@ -1015,11 +1077,11 @@ def build_model(
         node_budget=node_budget, stmt_budget=stmt_budget, should_stop=should_stop,
     )
     params = []
-    for bn_var in _list(_safe(lambda: func.parameter_vars), MAX_VARS):
+    for bn_var in converter._items(_safe(lambda: func.parameter_vars), MAX_VARS, "parameters"):
         var = converter.declare(bn_var)
         if var is not None:
             params.append(var)
-    for bn_var in _list(_safe(lambda: func.vars), MAX_VARS):
+    for bn_var in converter._items(_safe(lambda: func.vars), MAX_VARS, "variables"):
         converter.declare(bn_var)
     converter.convert(root)
     table = converter.table
@@ -1041,14 +1103,22 @@ def build_model(
         notes.append(f"{converter.unreadable} expression(s) could not be read")
     if converter.shared_names:
         notes.append(f"{converter.shared_names} name(s) are shared by several variables and were left alone")
+    capped = converter.cap_notes()
+    for text in capped:
+        log("warn", f"{model.name}: {text}")
+    notes.extend(capped)
     variables = {name: bn_var for name, bn_var in converter.variables.items() if table[name].is_auto}
-    return ModelBuild(model, variables, tuple(converter.signatures.values()), converter.truncated, tuple(notes))
+    returned = converter.returned_variable
+    if returned is not None and returned not in converter.variables:  # unknown, or a name shared by several variables
+        returned = None
+    return ModelBuild(model, variables, tuple(converter.signatures.values()), converter.truncated, tuple(notes), returned)
 
 
 def line_variables(func: Any, instr: Any) -> Set[str]:
     """Names of the variables an HLIL instruction (one line of the decompilation) uses."""
     converter = _Converter(func, use_types=False, node_budget=NODE_BUDGET, stmt_budget=STMT_BUDGET)
-    for bn_var in _list(_safe(lambda: func.parameter_vars), MAX_VARS) + _list(_safe(lambda: func.vars), MAX_VARS):
+    for bn_var in (converter._items(_safe(lambda: func.parameter_vars), MAX_VARS, "parameters")
+                   + converter._items(_safe(lambda: func.vars), MAX_VARS, "variables")):
         converter.declare(bn_var)
     op = _op(instr)
     if op in _CONTROL_FIELDS:
@@ -1056,12 +1126,14 @@ def line_variables(func: Any, instr: Any) -> Set[str]:
         node = converter._guarded(lambda: converter.expr(condition, 1)) if condition is not None else None
     elif op == "HLIL_RET":
         def returned() -> Optional[Node]:
-            values = [converter.expr(value, 2) for value in _list(_safe(lambda: instr.src), MAX_ARGS)]
+            values = [converter.expr(value, 2) for value in converter._items(_safe(lambda: instr.src), MAX_ARGS, "returned values")]
             return _fold("ret", values) if values else None
 
         node = converter._guarded(returned)
     else:
         node = converter._guarded(lambda: converter.statement(instr))
+    for text in converter.cap_notes():
+        log("warn", f"{function_label(func)}: {text}")
     if node is None:
         return set()
     return {item.name for item in iter_nodes(node) if isinstance(item, Var)}
@@ -1431,15 +1503,73 @@ class FunctionOutcome:
     analysis_skipped: bool = False
     variables: Mapping[str, Any] = field(default_factory=dict, repr=False)
     learned: Optional[Signature] = None
-    """The function's own parameter names after this run, for its callers."""
+    """The function's own parameter names after this run (and, for an unnamed function, the name of what it
+    returns), for its callers."""
 
     @property
     def proposed(self) -> int:
         return 0 if self.result is None else len(self.result.renames)
 
 
-def _learned_signature(label: str, model: FuncModel, result: RenameResult) -> Optional[Signature]:
+_WEAK_RETURN_NAMES = frozenset({"result", "ret", "retval", "rv", "res", "rc"})
+_ENGINE_SUFFIX = re.compile(r"_[0-9]+\Z")
+
+
+def _learned_return_name(
+    label: str,
+    model: FuncModel,
+    result: RenameResult,
+    returned: Optional[str],
+    signatures: Optional[SignatureDB],
+    generic_names: Collection[str],
+) -> Optional[str]:
+    """The name of the variable an unnamed function (``sub_401000``) returns, when that name says what it is.
+
+    Only a function whose every ``return`` gives the same variable counts, and
+    only when that variable is not one of its parameters.  Generated, generic
+    and suffixed (``hFile_2``) names are left out, and so are the weak names the
+    return value rule derives from a callee's own name (``ProcAddress`` from
+    ``GetProcAddress``, ``parse_result``), unless they are that callee's known
+    return name.
+    """
+    if returned is None or not is_auto_function_name(strip_decorations(label) or label):
+        return None
+    if any(param.name == returned for param in model.params):
+        return None
+    var = model.lookup(returned)
+    if var is None:
+        return None
+    name = result.mapping.get(returned)
+    if name is None:
+        if var.is_auto and returned not in result.kept:
+            return None  # still the generated name
+        name = returned
+    if (not is_identifier(name) or len(name) > 64 or is_auto_name(name, model.arch) or _ENGINE_SUFFIX.search(name)
+            or name in _IGNORED_PARAMETER_NAMES or name.lower() in _WEAK_RETURN_NAMES
+            or name.lower() in generic_names):
+        return None
+    for call in model.calls():
+        base = callee_base_name(call.target) if call.target else None
+        if not base or name not in (strip_verb_prefix(base), base + "_result"):
+            continue
+        known = signatures.lookup(call.target) if signatures is not None else None
+        if known is None or known.return_name != name:
+            return None
+    return name
+
+
+def _learned_signature(
+    label: str,
+    model: FuncModel,
+    result: RenameResult,
+    *,
+    returned: Optional[str] = None,
+    signatures: Optional[SignatureDB] = None,
+    generic_names: Collection[str] = (),
+) -> Optional[Signature]:
+    """``label``'s parameter names after this run and, for an unnamed function, the name of what it returns."""
     mapping = result.mapping
+    return_name = _learned_return_name(label, model, result, returned, signatures, generic_names)
     params: List[Param] = []
     named = 0
     for var in model.params:
@@ -1451,6 +1581,11 @@ def _learned_signature(label: str, model: FuncModel, result: RenameResult) -> Op
             named += 1
         else:
             params.append(Param(None, ""))
+    if return_name is not None:
+        try:
+            return Signature(label, tuple(params[:MAX_PARAMS]), return_name=return_name)
+        except ModelError:
+            pass  # e.g. a reserved word: the parameter names alone are still worth keeping
     if not named:
         return None
     try:
@@ -1470,8 +1605,8 @@ def process_function(
 ) -> FunctionOutcome:
     """Build the model of ``func``, run the engine and, with ``apply``, write the names back.
 
-    ``learned`` maps function names to their parameter names found earlier in a
-    run over many functions (callees first); it is read for the calls of
+    ``learned`` maps function names to their parameter (and return) names found
+    earlier in a run over many functions (callees first); it is read for the calls of
     ``func`` and updated with ``func``'s own.  ``only`` limits the names written
     to those of the listed variables.  The caller groups the writes into an undo
     step (see :func:`undo_group`).  ``should_stop`` (a cancellation poll) is
@@ -1496,8 +1631,20 @@ def process_function(
     binary = list(build.signatures)
     if learned:
         targets = {call.target for call in build.model.calls() if call.target}
-        binary += [learned[target] for target in sorted(targets) if target in learned]
-    result = config.engine(config.database(binary)).run(build.model, should_stop=should_stop)
+        typed = {signature.name: signature for signature in build.signatures}
+        for target in sorted(targets):
+            entry = learned.get(target)
+            if entry is None:
+                continue
+            known = typed.get(target)
+            if known is not None and entry.return_name is not None and not any(entry.param_names):
+                # only a learned return name: keep the parameter names of Binary Ninja's type
+                if known.return_name is not None or known.returns_arg is not None:
+                    continue
+                entry = replace(known, return_name=entry.return_name)
+            binary.append(entry)
+    database = config.database(binary)
+    result = config.engine(database).run(build.model, should_stop=should_stop)
     outcome.result = result
     if should_stop is not None and should_stop():
         outcome.notes.append("cancelled")
@@ -1508,7 +1655,11 @@ def process_function(
         text = f"at least {len(result.skipped)} proposal(s) were rejected; only the first {len(result.skipped)} were recorded"
         log("warn", f"{outcome.function}: {text}")
         outcome.notes.append(text)
-    outcome.learned = _learned_signature(outcome.function, build.model, result)
+    generic = DEFAULT_GENERIC_PARAMETER_NAMES if config.generic_names is None else config.generic_names
+    outcome.learned = _learned_signature(
+        outcome.function, build.model, result, returned=build.returned, signatures=database,
+        generic_names=frozenset(str(name).strip().lower() for name in generic),
+    )
     if learned is not None and outcome.learned is not None:
         learned[outcome.function] = outcome.learned
     if apply and result.renames:
@@ -1535,12 +1686,22 @@ def call_order(functions: Iterable[Any], should_stop: Optional[Callable[[], bool
     class _Stopped(Exception):
         pass
 
+    capped: List[Any] = []
+
     def callees(func: Any) -> Iterator[Any]:
         if should_stop is not None and should_stop():
             raise _Stopped
-        starts = sorted({start for start in (_safe(lambda: int(callee.start)) for callee in _list(_safe(lambda: func.callees), 4096))
+        found, cut = _capped(_safe(lambda: func.callees), _MAX_CALLEES)
+        if cut:
+            capped.append(func)
+        starts = sorted({start for start in (_safe(lambda: int(callee.start)) for callee in found)
                          if isinstance(start, int) and start in by_start})
         return (by_start[start] for start in starts)
+
+    def warn_capped() -> None:
+        if capped:
+            log("warn", f"{len(capped)} function(s) call more than {_MAX_CALLEES} functions; only the first "
+                        f"{_MAX_CALLEES} callees of each were ordered first (for example {function_label(capped[0])})")
 
     seen: Set[int] = set()
     order: List[Any] = []
@@ -1563,6 +1724,7 @@ def call_order(functions: Iterable[Any], should_stop: Optional[Callable[[], bool
                     order.append(node)
     except _Stopped:
         return items
+    warn_capped()
     listed = {id(func) for func in order}
     order.extend(func for func in items if id(func) not in listed)
     return order

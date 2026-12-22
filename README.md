@@ -60,10 +60,10 @@ settings that turn the rules off.
 | Rule | Setting | What it does |
 |---|---|---|
 | Name Entry Point Parameters | `quick_rename.rules.selfSignature` | Names the function's own parameters when its name has a known signature: `main` (`argc`, `argv`, `envp`), `wmain`, `WinMain`, `wWinMain`, `DllMain`, `DllEntryPoint`, `ServiceMain`, `DriverEntry`, and any function in your signature file. It comes first, so `DllMain`'s first parameter stays `hinstDLL` even when it is passed to another function. |
-| Name Resolved Function Pointers | `quick_rename.rules.resolvedImport` | `p = GetProcAddress(h, "VirtualAlloc")` names `p` `pfnVirtualAlloc` (the prefix is `quick_rename.resolvedFunctionPrefix`). Also `dlsym`, `dlvsym`, `GetProcAddressForCaller`, `MmGetSystemRoutineAddress` and `LdrGetProcedureAddress` (whose fourth argument receives the address), with the name given directly or through a variable holding the string (also one set by `RtlInitUnicodeString`). Calls through the variable then use the resolved function's parameter and return names: `p(0, 0x1000, 0x3000, 4)` returning into `x` names `x` `mem`. |
-| Name String Variables | `quick_rename.rules.stringConst` | `x = "/etc/fstab"` names `x` `str_etc_fstab`. The same applies to the destination of `strcpy`, `memcpy`, `sprintf`, `swprintf`, `lstrcpyW`, `StringCchCopyW`, `StringCchPrintfExW`, `RtlStringCchCopyW`, `RtlInitUnicodeString`, `RtlCreateUnicodeString` and similar functions (also as `__builtin_` intrinsics) when the source is a literal. printf conversions are dropped; paths keep their last four words, other text its first four. Cyrillic and Greek text is transliterated (`"Привет"` gives `str_privet`); text in other scripts gives `str_u` and six hex digits of a hash, so different strings get different names. |
+| Name Resolved Function Pointers | `quick_rename.rules.resolvedImport` | `p = GetProcAddress(h, "VirtualAlloc")` names `p` `pfnVirtualAlloc` (the prefix is `quick_rename.resolvedFunctionPrefix`). Also `dlsym`, `dlvsym`, `GetProcAddressForCaller`, `MmGetSystemRoutineAddress`, `RtlFindExportedRoutineByName`, `FltGetRoutineAddress`, `NdisGetRoutineAddress` and `LdrGetProcedureAddress` (whose fourth argument receives the address), with the name given directly or through a variable holding the string (also one set by `RtlInitUnicodeString`). Calls through the variable then use the resolved function's parameter and return names: `p(0, 0x1000, 0x3000, 4)` returning into `x` names `x` `mem`. |
+| Name String Variables | `quick_rename.rules.stringConst` | `x = "/etc/fstab"` names `x` `str_etc_fstab`. The same applies to the destination of `strcpy`, `memcpy`, `sprintf`, `swprintf`, `lstrcpy`, `lstrcpyW`, `StringCchCopyW`, `StringCchPrintfExW`, `RtlStringCchCopyW`, `RtlInitUnicodeString`, `RtlCreateUnicodeString` and similar functions (also as `__builtin_` intrinsics) when the source is a literal. printf conversions are dropped; paths keep their last four words, other text its first four. Cyrillic and Greek text is transliterated (`"Привет"` gives `str_privet`); text in other scripts gives `str_u` and six hex digits of a hash, so different strings get different names. |
 | Name Arguments After Parameters | `quick_rename.rules.calleeParam` | `ReadFile(x, ...)` names `x` `hFile`. For `f(&x)` one pointer prefix is removed from the parameter name (`lpNumberOfBytesRead` gives `NumberOfBytesRead`). When `x` is passed to several functions, a specific parameter name beats a generic one from `quick_rename.genericParameterNames` (`hObject`, `ptr`, `buf`, `dest` ...), then the name seen most often wins, then the first one. A generic name is used only when no other rule names the variable, not even in a later pass (generic names are applied after a pass that found no other name), so a return value, member or stored-in name beats it (`x = VirtualAlloc(...); memcpy(x, ...)` gives `mem`, not `dest`). Parameter names shorter than two characters are not used. |
-| Name Return Values | `quick_rename.rules.returnValue` | `x = f(...)` names `x` after `f`: the return name of `f` if one is known (`malloc` gives `mem`, `fopen` gives `fp`, `CreateFileW` gives `hFile`, `sprintf` gives `len`), otherwise `f` without a leading Get, Create, Alloc, Allocate or Open word (`GetProcAddress` gives `ProcAddress`), otherwise `f_result` (see `quick_rename.returnValueFallback`). A function that returns one of its arguments (`strcpy`, `memcpy`, `memset`, `strcat` ...) makes `x` a copy of that argument once the argument has a name, and never gives `strcpy_result`. Objective-C methods are named after the selector (`-[NSData dataWithContentsOfFile:]` gives `data`, `-[NSString initWithFormat:]` gives `string`; for `objc_msgSend` the selector argument is used). Calls of unnamed functions such as `sub_401000` are ignored. |
+| Name Return Values | `quick_rename.rules.returnValue` | `x = f(...)` names `x` after `f`: the return name of `f` if one is known (`malloc` gives `mem`, `fopen` gives `fp`, `CreateFileW` gives `hFile`, `sprintf` gives `len`), otherwise `f` without a leading Get, Create, Alloc, Allocate or Open word (`GetProcAddress` gives `ProcAddress`), otherwise `f_result` (see `quick_rename.returnValueFallback`). A function that returns one of its arguments (`strcpy`, `memcpy`, `memset`, `strcat` ...) makes `x` a copy of that argument once the argument has a name, and never gives `strcpy_result`. Objective-C methods are named after the selector (`-[NSData dataWithContentsOfFile:]` gives `data`, `-[NSString initWithFormat:]` gives `string`; for `objc_msgSend` the selector argument is used). Calls of unnamed functions such as `sub_401000` are ignored, unless *Rename Variables in All Functions* (or *in This Function and Its Callees*) already processed that function and every `return` in it gives the same variable with a specific name: `rax = sub_401000()` then gets that name (`hFile` when `sub_401000` returns the result of `CreateFileW`). Generic, generated and numbered names (`hFile_2`) and names made from a callee's own name (`ProcAddress`, `f_result`) are not passed on. |
 | Name Structure Loads | `quick_rename.rules.fieldSource` | `x = obj->hWnd` (or `x = &obj->buffer`) names `x` after the member. An element of a member array gets the singular (`x = obj->items[i]` gives `item`), a value loaded through a pointer member loses one pointer prefix (`x = *obj->ppName` gives `pName`). Generated member names (`field_8`, `__offset(0x8)`) are not used and an `m_` prefix is dropped. |
 | Propagate Names Through Copies | `quick_rename.rules.copyPropagation` | `x = y` where `y` has a meaningful name gives `x` the same name (with a suffix, see below); `y` may also be a named global (`x = g_hInstance` gives `hInstance`, `x = stderr` gives `stderr_2`). Chains of copies are followed. With `quick_rename.copyPropagationBackward`, `x = y` where `x` has a name and `y` is written only once names `y` as well: in `rax_1 = sub_401000(); var_20 = rax_1; ReadFile(var_20, ...)` both get a name. |
 | Name Values Stored in Structures | `quick_rename.rules.fieldSink` | `ctx->hFile = x` names `x` `hFile`. Loads from members have priority. |
@@ -129,21 +129,23 @@ For each called function the first of these that knows it is used:
    table. Generated parameter names such as `arg1` and `this` are ignored. During
    *Rename Variables in All Functions* the functions are processed callees first, so
    the parameter names a function just got are used for its callers;
-3. the built-in list of 577 C library, POSIX, glibc (`__*_chk`), Microsoft C runtime,
-   Win32 (kernel32, user32, advapi32, ws2_32, wininet, winhttp, shell32, ole32),
-   native API and kernel functions. Its parameter names follow the public
+3. the built-in list of 621 C library, POSIX, glibc (`__*_chk`), Microsoft C runtime,
+   Win32 (kernel32, user32, advapi32, ws2_32, wininet, winhttp, shell32, shlwapi, ole32,
+   oleaut32, bcrypt), native API and kernel functions. Its parameter names follow the public
    documentation: the Linux man pages, the Linux Standard Base and Microsoft's Win32
    and Windows Driver Kit reference. The two undocumented loader functions
    `LdrGetProcedureAddress` and `GetProcAddressForCaller` use the parameter names of
    the documented `GetProcAddress` (`hModule`, `lpProcName`) and plain descriptive
    words. Windows functions are listed under their `W` name and also match the `A`
-   name.
+   name; kernel32's unsuffixed `lstrcpy`, `lstrlen` ... are listed as well.
 
 Import decorations are ignored when looking a function up: `__imp_`, `j_`,
 `@plt`, symbol versions (`@@GLIBC_2.2.5`), stdcall suffixes (`_CreateFileW@28`), a
 leading underscore, `__isoc99_`, `__builtin_` and a `pfn` prefix (a variable you named
-`pfnCreateFileW` is called like `CreateFileW`). Each source above is searched under all
-these names before the next source is consulted.
+`pfnCreateFileW` is called like `CreateFileW`). A native routine is also found under its
+other documented entry point: `ZwCreateFile` uses the entry for `NtCreateFile` and the
+other way round. Each source above is searched under all these names before the next
+source is consulted.
 
 ## Commands
 
@@ -256,7 +258,9 @@ are read, and the rest of a larger file is reported and ignored.
   Binary Ninja passes plugin commands the line, not the token under the cursor.
 - Swift names are not demangled into selectors the way Objective-C methods are.
 - Extremely large functions are only partly analysed (500,000 expression nodes,
-  100,000 statements); the report says so. A subexpression nested more than about
+  100,000 statements); the report says so. Lists read from Binary Ninja are read up to
+  a limit (65,536 variables, 256 call arguments, 4096 structure members, 128 prototype
+  parameters); a longer list is noted in the report and logged as a warning. A subexpression nested more than about
   110 levels deep, or a statement that cannot be modelled, is skipped on its own and
   the rest of the function is still analysed; the report counts them.
 - A variable without a type cannot be renamed through the API and is reported as not
