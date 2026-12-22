@@ -59,7 +59,7 @@ def test_metadata_version_and_api(manifest):
 
 def test_version(manifest):
     assert VERSION_RE.fullmatch(manifest["version"])
-    assert manifest["version"] == "1.0.3" == __version__
+    assert manifest["version"] == "1.0.4" == __version__
 
 
 def test_types(manifest):
@@ -166,6 +166,7 @@ def test_ci_runs_the_full_matrix_with_coverage():
     for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
                    "fail-fast: false", "coverage run", "coverage report"):
         assert needle in ci, needle
+    assert "macos" not in ci.lower()  # macOS runners get cancelled during release waves and fail the run
     release = _read(os.path.join(".github", "workflows", "release.yml"))
     assert "Vector35/plugin_actions@v1" in release and "workflow_dispatch" in release
 
@@ -194,3 +195,13 @@ def test_readme_mentions_every_command_and_setting():
         assert key in readme, key
     for target in re.findall(r"!\[[^\]]*\]\(([^)]+)\)", readme):
         assert target.startswith("https://"), target
+
+
+def test_readme_settings_table_gives_every_title():
+    from quick_rename import plugin
+
+    readme = _read("README.md")
+    for key, properties in plugin.SETTINGS:
+        row = next(line for line in readme.splitlines() if line.startswith(f"| `{key}` | "))
+        meaning = row.split(" | ", 2)[2]
+        assert meaning.startswith(properties["title"] + "."), key

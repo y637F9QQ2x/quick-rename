@@ -584,3 +584,22 @@ def test_config_engine():
     assert flags["pointer_prefix"] and not flags["copy_prop"] and engine.max_passes == 3
     custom = BUILTIN_SIGNATURES.layered([])
     assert next(rule for rule in config.engine(custom).rules if rule.name == "callee_param").signatures is custom
+
+
+def test_capped_skips_are_logged_and_noted(monkeypatch):
+    from quick_rename.core import engine as engine_module
+
+    class Unknown:
+        name = "unknown"
+
+        def apply(self, func):
+            return {f"gone_{index}": "name" for index in range(3)}
+
+    monkeypatch.setattr(engine_module, "MAX_SKIPS", 1)
+    monkeypatch.setattr(adapter.RenameConfig, "engine", lambda self, signatures=None: engine_module.RenameEngine([Unknown()]))
+    _, func, _, _ = renamed_function()
+    outcome = adapter.process_function(func, adapter.RenameConfig(), apply=False)
+    assert outcome.result.skips_truncated and len(outcome.result.skipped) == 1
+    expected = "at least 1 proposal(s) were rejected; only the first 1 were recorded"
+    assert expected in outcome.notes
+    assert any(text == f"worker: {expected}" for text in bn.logged("warn"))

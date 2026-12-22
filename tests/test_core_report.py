@@ -116,3 +116,15 @@ def test_summary_rows_are_capped(monkeypatch):
     entries = [FunctionSummary(f"f{index}", index, 1, 1) for index in range(5)]
     assert "| ... | | 3 more | |" in render_summary_markdown(entries)
     assert len(render_summary_text(entries).splitlines()) == 4
+
+
+def test_truncated_skips_are_counted_as_at_least():
+    skips = tuple(Skip("fixed", f"v{index}", "x", "unknown variable") for index in range(report.MAX_DETAIL_ROWS + 3))
+    capped = sample(skipped=skips, skips_truncated=True)
+    markdown = render_markdown(capped)
+    assert "| ... | at least 3 more | | |" in markdown
+    assert f"At least {len(skips)} proposals were skipped; only the first {len(skips)} were recorded." in markdown
+    assert f"at least {len(skips)} proposals were skipped" in render_text(capped)
+    complete = sample(skipped=skips)
+    assert "| ... | 3 more | | |" in render_markdown(complete) and "at least" not in render_markdown(complete).lower()
+    assert "at least" not in render_text(complete)

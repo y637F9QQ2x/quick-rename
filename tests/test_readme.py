@@ -129,6 +129,14 @@ def test_development_lists_the_environment_variables():
     text = _readme()
     development = text[text.index("## Development"):]
     assert "| `BN_API_PATH` |" in development and "tests/test_api_conformance.py" in development
+    assert "| `QUICK_RENAME_PERF` |" in development
+
+
+def test_installation_section_comes_before_the_commands():
+    text = _readme()
+    assert "## Installation" in text and text.index("## Installation") < text.index("## Where the commands are")
+    installation = text[text.index("## Installation"):text.index("## Where the commands are")]
+    assert "Plugins > Manage Extensions" in installation and "user plugins folder" in installation
     assert os.path.isfile(os.path.join(ROOT, "tests", "test_api_conformance.py"))
 
 

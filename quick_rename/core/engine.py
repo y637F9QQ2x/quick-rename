@@ -40,7 +40,8 @@ MAX_PASSES = 10
 """Upper bound on fixed-point passes."""
 
 MAX_SKIPS = 1000
-"""At most this many skipped proposals are recorded per run."""
+"""At most this many skipped proposals are recorded per run (:attr:`RenameResult.skips_truncated` tells
+when more were dropped)."""
 
 MAX_ERROR_LENGTH = 300
 
@@ -89,6 +90,8 @@ class RenameResult:
     errors: Tuple[str, ...] = ()
     kept: Tuple[str, ...] = ()
     """Automatic variables a rule confirmed under the name they already had."""
+    skips_truncated: bool = False
+    """True when more than :data:`MAX_SKIPS` proposals were skipped: ``skipped`` then lists only the first ones."""
 
     @property
     def mapping(self) -> Dict[str, str]:
@@ -172,6 +175,7 @@ class _Run:
         self.reserved.difference_update(self.order)
         self.skips: List[Skip] = []
         self.skip_keys: Set[Tuple[str, str, str, str]] = set()
+        self.skips_truncated = False
         self.errors: List[str] = []
         self.view: Optional[FuncModel] = None
         self.pending: List[Tuple[str, str, str]] = []  # held-back fallbacks: (rule, original variable, name)
@@ -185,7 +189,10 @@ class _Run:
 
     def _skip(self, rule: str, var: str, wanted: str, reason: str) -> None:
         key = (rule, var, wanted, reason)
-        if key in self.skip_keys or len(self.skips) >= MAX_SKIPS:
+        if key in self.skip_keys:
+            return
+        if len(self.skips) >= MAX_SKIPS:
+            self.skips_truncated = True
             return
         self.skip_keys.add(key)
         self.skips.append(Skip(rule, var, wanted[:NAME_MAX_LENGTH * 2], reason))
@@ -370,6 +377,7 @@ class _Run:
             skipped=tuple(self.skips),
             errors=tuple(self.errors),
             kept=tuple(name for name in self.order if name in self.history and self.current[name] == name),
+            skips_truncated=self.skips_truncated,
         )
 
 

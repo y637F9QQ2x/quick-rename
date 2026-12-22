@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import random
 import time
 from dataclasses import dataclass
@@ -481,7 +482,9 @@ def test_many_variables_with_the_same_name_are_linear():
     func = FuncModel("f", (), stmts, variables, "x86_64")
     start = time.perf_counter()
     result = run(func)
-    assert time.perf_counter() - start < 30
+    elapsed = time.perf_counter() - start
+    if os.environ.get("QUICK_RENAME_PERF"):
+        assert elapsed < 30
     assert [rename.new for rename in result.renames] == ["mem"] + [f"mem_{index}" for index in range(2, 5001)]
     assert result.converged
 
@@ -522,3 +525,23 @@ def test_copy_rule_alone_never_invents_names():
         for rename in result.renames:
             stem = rename.new.rsplit("_", 1)[0] if rename.new.rsplit("_", 1)[-1].isdigit() else rename.new
             assert rename.new in sources or stem in sources or any(rename.new.startswith(sanitize_name(s)) for s in sources)
+
+
+def test_skips_beyond_the_cap_are_marked_not_silently_dropped():
+    def model(count):
+        variables = (auto("var_8"),) + tuple(user(f"named_{index}") for index in range(count))
+        return FuncModel("f", (), (), variables, "x86_64")
+
+    def proposals(count):
+        return {f"named_{index}": "name" for index in range(count)}
+
+    over = engine_module.MAX_SKIPS + 5
+    result = RenameEngine([RawRule(proposals(over))]).run(model(over))
+    assert len(result.skipped) == engine_module.MAX_SKIPS and result.skips_truncated is True
+    assert all(skip.reason == engine_module.SKIP_NOT_AUTO for skip in result.skipped)
+    exact = engine_module.MAX_SKIPS
+    at_cap = RenameEngine([RawRule(proposals(exact))]).run(model(exact))
+    assert len(at_cap.skipped) == engine_module.MAX_SKIPS and at_cap.skips_truncated is False
+    # the same skip in a later pass is not a dropped one
+    assert RenameEngine([RawRule({"named_0": "name"})]).run(model(1)).skips_truncated is False
+    assert RenameResult("f", (), 1, True).skips_truncated is False

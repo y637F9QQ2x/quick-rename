@@ -1504,6 +1504,10 @@ def process_function(
         return outcome
     if result.errors:
         outcome.notes.append(f"{len(result.errors)} rule error(s)")
+    if result.skips_truncated:
+        text = f"at least {len(result.skipped)} proposal(s) were rejected; only the first {len(result.skipped)} were recorded"
+        log("warn", f"{outcome.function}: {text}")
+        outcome.notes.append(text)
     outcome.learned = _learned_signature(outcome.function, build.model, result)
     if learned is not None and outcome.learned is not None:
         learned[outcome.function] = outcome.learned

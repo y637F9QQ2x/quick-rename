@@ -397,7 +397,9 @@ def test_rename_all_asks_first(registered, view):
     bn.set_ui_enabled(True)
     bn.queue_answers("show_message_box", NO)
     command("Rename Variables in All Functions").action(view)
-    assert "in 1 function(s)?" in bn.message_boxes[-1]["text"] and bn.BackgroundTaskThread.started == []
+    assert "in 1 function(s)?" in bn.message_boxes[-1]["text"]
+    # only the counting task ran (off the UI thread); no rename task started
+    assert [type(task) for task in bn.BackgroundTaskThread.started] == [plugin._CommandTask]
     assert plugin._RUNNING == set()
     bn.Settings().set_bool(plugin.SETTING_CONFIRM_ALL, False)
     command("Rename Variables in All Functions").action(view)
@@ -808,3 +810,169 @@ def test_registration_survives_a_missing_analysis_event(monkeypatch):
     monkeypatch.setattr(bn, "BinaryViewType", NoEvents)
     assert plugin.register() is True
     assert any("Rename After Initial Analysis is unavailable" in text for text in bn.logged("warn"))
+
+
+# ------------------------------------------- work over many functions stays off the UI thread
+
+
+def _chain(view, count):
+    functions = [make_function(view, 0x1000 + index * 0x100, f"f{index}") for index in range(count)]
+    for caller, callee in zip(functions, functions[1:]):
+        caller.callee_starts = [callee.start]
+    functions[-1].callee_starts = []
+    return functions
+
+
+@pytest.mark.parametrize("confirm", [True, False])
+def test_callees_and_library_checks_are_read_in_background_tasks(registered, view, monkeypatch, confirm):
+    functions = _chain(view, 3)
+    reads = []
+    real_callees = type(functions[0]).callees
+
+    def spy_callees(self):
+        reads.append(("callees", len(bn.BackgroundTaskThread.started)))
+        return real_callees.fget(self)
+
+    real_library = adapter.is_library_function
+
+    def spy_library(func):
+        reads.append(("library", len(bn.BackgroundTaskThread.started)))
+        return real_library(func)
+
+    monkeypatch.setattr(type(functions[0]), "callees", property(spy_callees))
+    monkeypatch.setattr(adapter, "is_library_function", spy_library)
+    bn.set_ui_enabled(True)
+    bn.Settings().set_bool(plugin.SETTING_CONFIRM_ALL, confirm)
+    bn.queue_answers("show_message_box", YES)
+    command("Rename Variables in This Function and Its Callees").action(view, functions[0])
+    # nothing walked the call graph or classified a function before a background task had started
+    assert reads and all(started > 0 for _, started in reads)
+    assert {kind for kind, _ in reads} == {"callees", "library"}
+    assert [func.vars[0].name for func in functions] == ["mem", "mem", "mem"] and plugin._RUNNING == set()
+    run = rename_all_runs()[-1]
+    assert run._title() == "Rename Variables in This Function and Its Callees" and len(run.entries) == 3
+    if confirm:
+        assert "in 3 function(s)?" in bn.message_boxes[0]["text"]
+        assert isinstance(bn.BackgroundTaskThread.started[0], plugin._CommandTask)  # the counting task
+
+
+def test_rename_all_counts_in_a_background_task(registered, view, monkeypatch):
+    make_function(view)
+    seen = []
+    real_library = adapter.is_library_function
+    monkeypatch.setattr(adapter, "is_library_function",
+                        lambda func: seen.append(len(bn.BackgroundTaskThread.started)) or real_library(func))
+    bn.set_ui_enabled(True)
+    bn.queue_answers("show_message_box", YES)
+    command("Rename Variables in All Functions").action(view)
+    assert seen and all(started > 0 for started in seen)
+    assert "in 1 function(s)?" in bn.message_boxes[0]["text"] and rename_all_runs()[-1]._title() == "Rename Variables in All Functions"
+    assert plugin._RUNNING == set()
+
+
+def test_cancelling_the_count_asks_nothing_and_releases_the_file(registered, view):
+    _chain(view, 3)
+    bn.set_ui_enabled(True)
+    bn.BackgroundTaskThread.cancel_after_updates = 1
+    command("Rename Variables in This Function and Its Callees").action(view, view.functions[0])
+    assert bn.message_boxes == [] and rename_all_runs() == [] and plugin._RUNNING == set()
+    command("Rename Variables in All Functions").action(view)
+    assert bn.message_boxes == [] and rename_all_runs() == [] and plugin._RUNNING == set()
+
+
+def test_the_file_stays_busy_until_the_question_is_answered(registered, view, monkeypatch):
+    make_function(view)
+    bn.set_ui_enabled(True)
+    busy = []
+    real_confirm = plugin._confirm_all
+
+    def confirm(bv, key, *args):
+        busy.append(key in plugin._RUNNING)  # the count handed the file over to the question
+        with pytest.raises(plugin._UserError):
+            plugin._start_all(bv, apply=True, confirm=True)
+        real_confirm(bv, key, *args)
+
+    monkeypatch.setattr(plugin, "_confirm_all", confirm)
+    bn.queue_answers("show_message_box", NO)
+    command("Rename Variables in All Functions").action(view)
+    assert busy == [True] and rename_all_runs() == [] and plugin._RUNNING == set()
+
+
+def test_cancelling_the_callee_search_in_the_run_renames_nothing(registered, view):
+    functions = _chain(view, 3)
+    bn.Settings().set_bool(plugin.SETTING_CONFIRM_ALL, False)
+    bn.BackgroundTaskThread.cancel_after_updates = 1
+    command("Rename Variables in This Function and Its Callees").action(view, functions[0])
+    run = rename_all_runs()[-1]
+    assert run.was_cancelled and run.entries == [] and functions[0].vars[0].name == "rax_1"
+    assert plugin._RUNNING == set()
+
+
+@pytest.mark.parametrize("confirm", [True, False])
+def test_callee_search_cap_is_logged_and_reported(registered, view, monkeypatch, confirm):
+    functions = _chain(view, 4)
+    monkeypatch.setattr(plugin, "MAX_CALLEES", 2)
+    bn.set_ui_enabled(True)
+    bn.Settings().set_bool(plugin.SETTING_CONFIRM_ALL, confirm)
+    bn.queue_answers("show_message_box", YES)
+    command("Rename Variables in This Function and Its Callees").action(view, functions[0])
+    assert any("stopped at 2 functions" in text and "f0" in text for text in bn.logged("warn"))
+    report = markdown_reports()[-1]
+    assert "at least 2 functions are reached and the others were not processed" in report["plaintext"]
+    assert [func.vars[0].name for func in functions] == ["mem", "mem", "rax_1", "rax_1"]
+
+
+def test_callee_closure_reports_truncation_only_when_functions_are_left():
+    class Node:
+        def __init__(self, start, callees=()):
+            self.start = start
+            self.callees = list(callees)
+            self.name = f"n{start}"
+
+    leaf = Node(3)
+    loop = Node(1)
+    middle = Node(2, [leaf, loop])
+    loop.callees = [middle]
+    found, truncated = plugin._callee_closure(loop, 3)
+    assert sorted(node.start for node in found) == [1, 2, 3] and truncated is False
+    found, truncated = plugin._callee_closure(loop, 2)
+    assert len(found) == 2 and truncated is True
+    # only already found functions are left on the stack: nothing was dropped
+    back = Node(5)
+    top = Node(4, [back])
+    back.callees = [top]
+    assert plugin._callee_closure(top, 2)[1] is False
+    many = Node(0, [Node(10 + index) for index in range(600)])
+    counts = []
+    found, truncated = plugin._callee_closure(many, 10_000, should_stop=lambda: True, progress=counts.append)
+    assert truncated is False and counts and len(found) < 601
+    assert len(plugin.callee_closure(many)) == 601
+
+
+def test_more_rejected_proposals_than_recorded_say_at_least(registered, view):
+    bn.set_ui_enabled(True)
+    func = view.add_function(0x1000)
+    x = func.add_var("var_8")
+    func.root = HLIL.block(HLIL.var_init(x, HLIL.call(HLIL.const_ptr(0x10))))
+
+    def fake_process(func, config, **kwargs):
+        from quick_rename.core.engine import RenameResult, Skip
+
+        result = RenameResult("f", (), 1, True, (Skip("r", "var_8", "rax", "name looks generated"),), skips_truncated=True)
+        outcome = adapter.FunctionOutcome("f", 0x1000, result)
+        outcome.auto_count = 1
+        outcome.variables = {"var_8": x}
+        return outcome
+
+    plugin_process = adapter.process_function
+    try:
+        adapter.process_function = fake_process
+        command("Rename Variables").action(view, func)
+        assert "At least 1 proposal(s) were rejected; Preview Renames lists them." in bn.message_boxes[-1]["text"]
+        line = func.root.body[0]
+        line.function = bn.HighLevelILFunction(func.root, func)
+        bn.message_boxes.clear()
+        command("Rename Variables on This Line").action(view, line)  # the line's result keeps the mark
+        assert "At least 1 proposal(s) were rejected" in bn.message_boxes[-1]["text"]
+    finally:
+        adapter.process_function = plugin_process

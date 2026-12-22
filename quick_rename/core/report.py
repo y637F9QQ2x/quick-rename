@@ -153,8 +153,11 @@ def render_markdown(
             label = rule_labels.get(skip.rule, skip.rule) if rule_labels else skip.rule
             lines.append(f"| {_plain(label)} | {_code(skip.var)} | {_code(skip.wanted)} | {_plain(skip.reason)} |")
         if len(result.skipped) > MAX_DETAIL_ROWS:
-            lines.append(f"| ... | {len(result.skipped) - MAX_DETAIL_ROWS} more | | |")
+            more = len(result.skipped) - MAX_DETAIL_ROWS
+            lines.append(f"| ... | {'at least ' if result.skips_truncated else ''}{more} more | | |")
         lines.append("")
+        if result.skips_truncated:
+            lines += [f"At least {len(result.skipped)} proposals were skipped; only the first {len(result.skipped)} were recorded.", ""]
     if result.errors:
         lines += ["## Rule errors", ""]
         lines += [f"- {_plain(error)}" for error in result.errors[:MAX_DETAIL_ROWS]]
@@ -187,6 +190,8 @@ def render_text(
         lines.append(f"  not applied: {_clean(old)} -> {_clean(new)}: {_clean(reason)}")
     for skip in result.skipped[:MAX_DETAIL_ROWS]:
         lines.append(f"  skipped: {skip.rule}: {_clean(skip.var)} -> {_clean(skip.wanted)}: {skip.reason}")
+    if result.skips_truncated:
+        lines.append(f"  at least {len(result.skipped)} proposals were skipped; only the first {len(result.skipped)} were recorded")
     for error in result.errors[:MAX_DETAIL_ROWS]:
         lines.append(f"  error: {_clean(error)}")
     return "\n".join(lines) + "\n"

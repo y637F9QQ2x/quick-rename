@@ -248,3 +248,37 @@ def test_the_fake_api_is_the_one_under_test():
 
     assert getattr(binaryninja, "FAKE", False)
     assert os.path.abspath(binaryninja.__file__).startswith(os.path.join(ROOT, "tests", "fake_binaryninja"))
+
+
+CLOCKS = {"perf_counter", "monotonic", "process_time", "time", "perf_counter_ns", "monotonic_ns"}
+
+
+def _uses_a_clock(node: ast.AST, timed: set) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr in CLOCKS:
+            return True
+        if isinstance(child, ast.Name) and child.id in timed:
+            return True
+    return False
+
+
+@pytest.mark.parametrize("path", TEST_FILES, ids=_rel)
+def test_timing_asserts_are_opt_in(path):
+    """No elapsed-time comparison runs in the default suite: each is gated behind QUICK_RENAME_PERF."""
+    tree = _tree(path)
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    timed = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and _uses_a_clock(node.value, set()):
+            timed.update(target.id for target in node.targets if isinstance(target, ast.Name))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assert) or not _uses_a_clock(node.test, timed):
+            continue
+        if not any(isinstance(child, ast.Compare) for child in ast.walk(node.test)):
+            continue
+        gated = False
+        current = parents.get(node)
+        while current is not None and not gated:
+            gated = isinstance(current, ast.If) and "QUICK_RENAME_PERF" in ast.dump(current.test)
+            current = parents.get(current)
+        assert gated, f"{_rel(path)}:{node.lineno}: timing assert outside an `if os.environ.get(\"QUICK_RENAME_PERF\")` block"

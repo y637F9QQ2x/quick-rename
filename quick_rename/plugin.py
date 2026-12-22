@@ -651,7 +651,8 @@ def _nothing_renamed(
         else:
             text += f"No rule found a name for any of its {unmatched} automatically named variable(s)."
         if result is not None and result.skipped:
-            text += f" {len(result.skipped)} proposal(s) were rejected; Preview Renames lists them."
+            least = "At least " if result.skips_truncated else ""
+            text += f" {least}{len(result.skipped)} proposal(s) were rejected; Preview Renames lists them."
     all_notes = list(notes) + [note for note in outcome.notes if note not in notes]
     if all_notes and include_notes:
         text +="\n\nNotes: " + "; ".join(all_notes)
@@ -785,6 +786,7 @@ def rename_line(bv: Any, instr: Any) -> None:
             outcome.result.converged,
             tuple(skip for skip in outcome.result.skipped if skip.var in names),
             outcome.result.errors,
+            skips_truncated=outcome.result.skips_truncated,
         )
         line_outcome = adapter.FunctionOutcome(
             outcome.function, outcome.address, line, outcome.applied, outcome.failed, outcome.notes,
@@ -885,11 +887,34 @@ def _choose_renames(bv: Any, func: Any, config: adapter.RenameConfig, outcome: a
     _start_task(bv, title, work, changes_view=True)
 
 
-def callee_closure(func: Any, limit: int = 100_000) -> List[Any]:
+MAX_CALLEES = 100_000
+"""Rename Variables in This Function and Its Callees processes at most this many functions."""
+
+
+def callee_closure(func: Any, limit: int = MAX_CALLEES) -> List[Any]:
     """``func`` and every function it calls, directly or indirectly (each once)."""
+    return _callee_closure(func, limit)[0]
+
+
+def _callee_closure(
+    func: Any, limit: int = MAX_CALLEES, *, should_stop: Optional[Callable[[], bool]] = None,
+    progress: Optional[Callable[[int], None]] = None,
+) -> Tuple[List[Any], bool]:
+    """:func:`callee_closure` and whether it stopped at ``limit`` with functions left (logged as a warning).
+
+    ``should_stop`` is polled (and ``progress`` told the count so far) every 256 functions; once it
+    returns True the functions found so far come back.
+    """
     found: Dict[int, Any] = {}
     stack = [func]
+    steps = 0
     while stack and len(found) < limit:
+        steps += 1
+        if steps % 256 == 0:
+            if progress is not None:
+                progress(len(found))
+            if should_stop is not None and should_stop():
+                return list(found.values()), False
         current = stack.pop()
         start = getattr(current, "start", None)
         if not isinstance(start, int) or start in found:
@@ -899,7 +924,15 @@ def callee_closure(func: Any, limit: int = 100_000) -> List[Any]:
             stack.extend(current.callees)
         except Exception:
             pass
-    return list(found.values())
+    truncated = any(isinstance(getattr(item, "start", None), int) and item.start not in found for item in stack)
+    if truncated:
+        adapter.log("warn", f"{_callees_note(limit)} ({adapter.function_label(func)})")
+    return list(found.values()), truncated
+
+
+def _callees_note(limit: int) -> str:
+    return (f"the search for callees stopped at {limit} functions: at least {limit} functions are reached "
+            "and the others were not processed")
 
 
 class RenameAllTask(bn.BackgroundTaskThread):
@@ -926,6 +959,8 @@ class RenameAllTask(bn.BackgroundTaskThread):
         quiet: bool = False,
         auto_run: bool = False,
         running_key: Any = None,
+        closure_root: Any = None,
+        notes: Sequence[str] = (),
     ) -> None:
         verb = "renaming" if apply else "previewing"
         super().__init__(f"Quick Rename: {verb} variables", True)
@@ -939,6 +974,8 @@ class RenameAllTask(bn.BackgroundTaskThread):
         self.quiet = quiet
         self.auto_run = auto_run
         self.running_key = running_key
+        self.closure_root = closure_root
+        self.extra_notes: List[str] = list(notes)
         self.entries: List[FunctionSummary] = []
         self.skipped_library = 0
         self.was_cancelled = False
@@ -946,6 +983,16 @@ class RenameAllTask(bn.BackgroundTaskThread):
         self.error: Optional[str] = None
 
     def _functions(self) -> List[Any]:
+        if self.closure_root is not None and self.selection is None:
+            self.progress = "Quick Rename: finding the callees"
+            self.selection, truncated = _callee_closure(
+                self.closure_root, MAX_CALLEES, should_stop=lambda: self.cancelled,
+                progress=lambda count: setattr(self, "progress", f"Quick Rename: finding the callees ({count} found)"),
+            )
+            if self.cancelled:
+                return []
+            if truncated:
+                self.extra_notes.append(_callees_note(MAX_CALLEES) + ".")
         functions = list(self.bv.functions) if self.selection is None else list(self.selection)
         if self.skip_library:
             kept = []
@@ -1027,7 +1074,7 @@ class RenameAllTask(bn.BackgroundTaskThread):
                     _RUNNING.discard(self.running_key)
 
     def _title(self) -> str:
-        if self.selection is not None:
+        if self.selection is not None or self.closure_root is not None:
             return "Rename Variables in This Function and Its Callees"
         return "Rename Variables in All Functions" if self.apply else "Preview Renames in All Functions"
 
@@ -1047,7 +1094,7 @@ class RenameAllTask(bn.BackgroundTaskThread):
 
     def _report(self) -> None:
         title = f"Quick Rename: {self.scope}" if self.apply else f"Quick Rename preview: {self.scope}"
-        notes = list(self.config.notes)
+        notes = list(self.config.notes) + self.extra_notes
         if self.skipped_library:
             notes.append(f"{self.skipped_library} library function(s) were left alone (setting {SETTING_SKIP_LIBRARY}).")
         if not self.apply:
@@ -1075,11 +1122,17 @@ def _start_all(
     apply: bool,
     confirm: bool,
     functions: Optional[List[Any]] = None,
+    closure_root: Any = None,
     scope: str = "all functions",
     quiet: bool = False,
     auto_run: bool = False,
 ) -> bool:
-    """Start a run over all functions (or ``functions``); False when the user declined."""
+    """Start a run over all functions (or ``functions``, or ``closure_root`` and its callees).
+
+    With a confirmation the functions are found and counted in a cancellable background task and
+    the question is asked on the main thread afterwards (:func:`_confirm_all`), so a large file
+    does not freeze the UI before the question appears.
+    """
     key = _view_key(bv)
     with _RUNNING_LOCK:
         if key in _RUNNING:
@@ -1089,23 +1142,81 @@ def _start_all(
         settings = bn.Settings()
         skip_library = _setting_bool(settings, SETTING_SKIP_LIBRARY, True, bv)
         if apply and confirm and _setting_bool(settings, SETTING_CONFIRM_ALL, True, bv) and _ui_enabled():
-            candidates = list(bv.functions) if functions is None else list(functions)
-            count = sum(1 for func in candidates if not (skip_library and adapter.is_library_function(func)))
-            question = (
-                f"Rename the automatically named variables in {count} function(s)?\n\n"
-                "This runs in the background and can be cancelled. All renames form one undo step (Edit > Undo). "
-                "Preview Renames in All Functions shows the names without changing anything."
-            )
-            name = "Rename Variables in All Functions" if functions is None else "Rename Variables in This Function and Its Callees"
-            if not _ask_yes_no(f"{TITLE}: {name}", question):
-                with _RUNNING_LOCK:
-                    _RUNNING.discard(key)
-                return False
+            selected = functions is not None or closure_root is not None
+            name = "Rename Variables in This Function and Its Callees" if selected else "Rename Variables in All Functions"
+
+            def scan(task: _CommandTask) -> None:
+                handed_over = False
+                try:
+                    found = _scan_all(task, bv, functions, closure_root, skip_library)
+                    if found is not None:
+                        candidates, count, notes = found
+                        _later(name, lambda: _confirm_all(bv, key, name, count, candidates, scope, skip_library, notes))
+                        handed_over = True
+                finally:
+                    if not handed_over:
+                        with _RUNNING_LOCK:
+                            _RUNNING.discard(key)
+
+            # the task does not hold the key itself: _confirm_all (or scan, when it ends early) releases it
+            _CommandTask(name, scan).start()
+            return True
         sweeps = _setting_int(settings, SETTING_SWEEPS, 1, bv)
         # the configuration (signature file I/O and parsing) is built inside the background task
         RenameAllTask(bv, None, apply=apply, sweeps=sweeps, skip_library=skip_library, functions=functions,
-                      scope=scope, quiet=quiet, auto_run=auto_run, running_key=key).start()
+                      scope=scope, quiet=quiet, auto_run=auto_run, running_key=key, closure_root=closure_root).start()
         return True
+    except BaseException:
+        with _RUNNING_LOCK:
+            _RUNNING.discard(key)
+        raise
+
+
+def _scan_all(
+    task: _CommandTask, bv: Any, functions: Optional[List[Any]], closure_root: Any, skip_library: bool,
+) -> Optional[Tuple[Optional[List[Any]], int, List[str]]]:
+    """(functions to pass on, how many are not library functions, report notes); None when cancelled."""
+    notes: List[str] = []
+    if closure_root is not None and functions is None:
+        task.progress = f"{TITLE}: finding the callees"
+        functions, truncated = _callee_closure(
+            closure_root, MAX_CALLEES, should_stop=lambda: bool(task.cancelled),
+            progress=lambda found: setattr(task, "progress", f"{TITLE}: finding the callees ({found} found)"),
+        )
+        if task.stopped():
+            return None
+        if truncated:
+            notes.append(_callees_note(MAX_CALLEES) + ".")
+    candidates = list(bv.functions) if functions is None else list(functions)
+    count = 0
+    for index, func in enumerate(candidates):
+        if index % 256 == 0:
+            task.progress = f"{TITLE}: counting the functions ({index} of {len(candidates)})"
+            if task.stopped():
+                return None
+        if not (skip_library and adapter.is_library_function(func)):
+            count += 1
+    return functions, count, notes
+
+
+def _confirm_all(
+    bv: Any, key: Any, name: str, count: int, functions: Optional[List[Any]], scope: str, skip_library: bool,
+    notes: Sequence[str],
+) -> None:
+    """Ask (on the main thread), then start the run that holds ``key``; ``key`` is released when it does not start."""
+    try:
+        question = (
+            f"Rename the automatically named variables in {count} function(s)?\n\n"
+            "This runs in the background and can be cancelled. All renames form one undo step (Edit > Undo). "
+            "Preview Renames in All Functions shows the names without changing anything."
+        )
+        if not _ask_yes_no(f"{TITLE}: {name}", question):
+            with _RUNNING_LOCK:
+                _RUNNING.discard(key)
+            return
+        sweeps = _setting_int(bn.Settings(), SETTING_SWEEPS, 1, bv)
+        RenameAllTask(bv, None, apply=True, sweeps=sweeps, skip_library=skip_library, functions=functions,
+                      scope=scope, running_key=key, notes=notes).start()
     except BaseException:
         with _RUNNING_LOCK:
             _RUNNING.discard(key)
@@ -1124,8 +1235,8 @@ def preview_all(bv: Any) -> None:
 
 @_command("Rename Variables in This Function and Its Callees")
 def rename_with_callees(bv: Any, func: Any) -> None:
-    functions = callee_closure(func)
-    _start_all(bv, apply=True, confirm=True, functions=functions,
+    # the callees are found in a background task: walking a large call graph here would freeze the UI
+    _start_all(bv, apply=True, confirm=True, closure_root=func,
                scope=f"{adapter.function_label(func)} and its callees")
 
 

@@ -35,6 +35,12 @@ A generic parameter name is only a fallback for any rule: in
 `rax_1 = CreateFileW(...); CloseHandle(rax_1)` the return value name `hFile` wins over
 `hObject`, and `rax = malloc(n); free(rax)` gives `mem`, not `ptr`.
 
+## Installation
+
+Install Quick Rename in Binary Ninja with **Plugins > Manage Extensions**, or clone this
+repository into Binary Ninja's user plugins folder (**Plugins > Open Plugin Folder...**)
+and restart Binary Ninja.
+
 ## Where the commands are
 
 All commands are in the **Plugins > Quick Rename** menu, in the same submenu of the
@@ -197,19 +203,19 @@ resource scope), so each database can have its own signature file and rules.
 | `quick_rename.rules.copyPropagation` | on | Propagate Names Through Copies. |
 | `quick_rename.rules.fieldSink` | on | Name Values Stored in Structures. |
 | `quick_rename.rules.pointerPrefix` | off | Prefix Pointer Names. |
-| `quick_rename.copyPropagationBackward` | on | Also name the source of a copy whose destination has a name. |
-| `quick_rename.genericParameterNames` | `hObject`, `ptr`, `buf`, `dest`, `src`, `data` ... | Parameter names that are only a fallback: specific parameter names and the names of the other rules win. |
-| `quick_rename.resolvedFunctionPrefix` | `pfn` | Prefix for resolved function pointers (empty: the function's name). |
-| `quick_rename.returnValueFallback` | on | Use `f_result` when a called function has no better name. |
-| `quick_rename.useBinaryNinjaTypes` | on | Use parameter names from Binary Ninja's types of called functions. |
-| `quick_rename.signatureFile` | empty | Path of a signature file: a regular file on a local disk. Network paths (`\\server\share\...`, `//server/...`) and device paths are refused without being opened, also when a database sets them, and the rename goes on without the file. |
-| `quick_rename.renameAnalysisNames` | off | Also rename variables whose names Binary Ninja chose (includes debug information names). |
-| `quick_rename.maxPasses` | 10 | Maximum number of passes (1 to 10). |
-| `quick_rename.showReportAfterRenaming` | off | Show the report of Rename Variables even when everything was applied. |
-| `quick_rename.confirmAllFunctions` | on | Ask before renaming or resetting all functions. |
-| `quick_rename.skipLibraryFunctions` | on | Leave library functions (signature or WARP matches) alone in runs over all functions. |
-| `quick_rename.allFunctionsSweeps` | 1 | Sweeps over all functions (1 to 3); stops early when a sweep renames nothing. |
-| `quick_rename.renameAfterAnalysis` | off | Rename all functions automatically when the initial analysis of a file finishes. This happens once per file: the database remembers it (view metadata `quick_rename.state`; a mark that the first release stored as `quick_rename.autoRan` is still honoured and moves to the new key the next time it changes), so reopening a saved database does not rename again, not even after *Reset Quick Rename Names in All Functions*. A run that fails before its renames are committed (they are rolled back) is forgotten, so the next initial analysis of the file tries again. |
+| `quick_rename.copyPropagationBackward` | on | Propagate Names Backward Through Copies. Also name the source of a copy whose destination has a name. |
+| `quick_rename.genericParameterNames` | `hObject`, `ptr`, `buf`, `dest`, `src`, `data` ... | Generic Parameter Names. Parameter names that are only a fallback: specific parameter names and the names of the other rules win. |
+| `quick_rename.resolvedFunctionPrefix` | `pfn` | Resolved Function Prefix. Prefix for resolved function pointers (empty: the function's name). |
+| `quick_rename.returnValueFallback` | on | Fallback Return Value Names. Use `f_result` when a called function has no better name. |
+| `quick_rename.useBinaryNinjaTypes` | on | Use Parameter Names From Types. Use parameter names from Binary Ninja's types of called functions. |
+| `quick_rename.signatureFile` | empty | Signature File. Path of a signature file: a regular file on a local disk. Network paths (`\\server\share\...`, `//server/...`) and device paths are refused without being opened, also when a database sets them, and the rename goes on without the file. |
+| `quick_rename.renameAnalysisNames` | off | Also Rename Names Binary Ninja Chose. Also rename variables whose names Binary Ninja chose (includes debug information names). |
+| `quick_rename.maxPasses` | 10 | Maximum Passes. Maximum number of passes (1 to 10). |
+| `quick_rename.showReportAfterRenaming` | off | Show Report After Renaming. Show the report of Rename Variables even when everything was applied. |
+| `quick_rename.confirmAllFunctions` | on | Confirm Renaming All Functions. Ask before renaming or resetting all functions. |
+| `quick_rename.skipLibraryFunctions` | on | Skip Library Functions. Leave library functions (signature or WARP matches) alone in runs over all functions. |
+| `quick_rename.allFunctionsSweeps` | 1 | Sweeps Over All Functions. Sweeps over all functions (1 to 3); stops early when a sweep renames nothing. |
+| `quick_rename.renameAfterAnalysis` | off | Rename After Initial Analysis. Rename all functions automatically when the initial analysis of a file finishes. This happens once per file: the database remembers it (view metadata `quick_rename.state`; a mark that the first release stored as `quick_rename.autoRan` is still honoured and moves to the new key the next time it changes), so reopening a saved database does not rename again, not even after *Reset Quick Rename Names in All Functions*. A run that fails before its renames are committed (they are rolled back) is forgotten, so the next initial analysis of the file tries again. |
 
 ## Signature files
 
@@ -314,6 +320,7 @@ python -m pytest tests/ -v
 | Environment variable | Effect |
 |---|---|
 | `BN_API_PATH` | Binary Ninja's `python` directory (the one holding the `binaryninja` package), for `tests/test_api_conformance.py` when the installation is not in a default location. |
+| `QUICK_RENAME_PERF` | Set to any non-empty value to also check the wall-clock budgets of the tests that bound the work of the parsers and the engine (off by default, as shared CI runners are too slow for fixed budgets). |
 
 Coverage of the core package (requires `coverage`):
 
