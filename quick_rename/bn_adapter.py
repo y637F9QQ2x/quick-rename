@@ -62,7 +62,13 @@ from .core.models import (
 )
 from .core.naming import callee_base_name, is_identifier, strip_decorations, strip_verb_prefix
 from .core.reader import decode_c_string, decode_wide_string
-from .core.rules import DEFAULT_ENABLED, DEFAULT_GENERIC_PARAMETER_NAMES, DEFAULT_RESOLVED_PREFIX, default_rules
+from .core.rules import (
+    DEFAULT_ENABLED,
+    DEFAULT_GENERIC_PARAMETER_NAMES,
+    DEFAULT_RESOLVED_PREFIX,
+    default_rules,
+    resolved_functions,
+)
 from .core.signatures import (
     MAX_DECL_LENGTH,
     MAX_PARAMS,
@@ -650,6 +656,7 @@ class _Converter:
                 stack.extend(("expr", value) for value in reversed(self._items(_safe(lambda: item.src), MAX_LIST_ITEMS, "returned values")))
                 continue
             if op == "HLIL_JUMP":
+                self.returns_other = True  # may leave the function: what it returns there is unknown
                 stack.append(("expr", _safe(lambda: item.dest)))
                 continue
             self._emit(self._guarded(lambda: self.statement(item)))
@@ -743,6 +750,8 @@ class _Converter:
         if op in _CAST_OPS:
             return UnaryOp("cast", self.expr(instr.src, depth + 1))
         if op in ("HLIL_CALL", "HLIL_TAILCALL"):
+            if op == "HLIL_TAILCALL":
+                self.returns_other = True  # the function returns whatever the tail-called function returns
             target, signature, callee = self._callee(_safe(lambda: instr.dest))
             args = [self.expr(param, depth + 1) for param in self._items(instr.params, MAX_ARGS, "call arguments")]
             if signature is not None and target not in self.signatures:
@@ -1525,8 +1534,9 @@ def _learned_return_name(
 ) -> Optional[str]:
     """The name of the variable an unnamed function (``sub_401000``) returns, when that name says what it is.
 
-    Only a function whose every ``return`` gives the same variable counts, and
-    only when that variable is not one of its parameters.  Generated, generic
+    Only a function whose every ``return`` gives the same variable counts (no
+    tail call or indirect jump leaves it elsewhere), and only when that variable
+    is not one of its parameters.  Generated, generic
     and suffixed (``hFile_2``) names are left out, and so are the weak names the
     return value rule derives from a callee's own name (``ProcAddress`` from
     ``GetProcAddress``, ``parse_result``), unless they are that callee's known
@@ -1548,11 +1558,14 @@ def _learned_return_name(
             or name in _IGNORED_PARAMETER_NAMES or name.lower() in _WEAK_RETURN_NAMES
             or name.lower() in generic_names):
         return None
+    resolved = resolved_functions(model)
     for call in model.calls():
-        base = callee_base_name(call.target) if call.target else None
+        # the name the return value rule used: a function looked up by name (GetProcAddress) counts as that name
+        target = resolved[call.callee.name][0] if call.callee is not None and call.callee.name in resolved else call.target
+        base = callee_base_name(target) if target else None
         if not base or name not in (strip_verb_prefix(base), base + "_result"):
             continue
-        known = signatures.lookup(call.target) if signatures is not None else None
+        known = signatures.lookup(target) if signatures is not None else None
         if known is None or known.return_name != name:
             return None
     return name

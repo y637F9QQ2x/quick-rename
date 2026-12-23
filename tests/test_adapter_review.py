@@ -160,6 +160,64 @@ def test_weak_names_derived_from_a_callee_name_are_not_passed_on(callee_name, ex
     assert outcomes["sub_1000"].result.mapping == {}
 
 
+@pytest.mark.parametrize("exit_shape", ["tailcall", "jump"])
+def test_a_tail_call_or_jump_out_of_the_function_teaches_nothing(exit_shape):
+    bv = make_view()
+    func = bv.add_function(0x2000)
+    handle = add_var(func, "var_10")
+    if exit_shape == "tailcall":
+        last = HLIL.tailcall(importing(bv, 0x88, "ExitProcess"), HLIL.const(1))
+    else:
+        last = HLIL.jump(HLIL.var(add_var(func, "var_20")))
+    func.root = HLIL.block(
+        HLIL.var_init(handle, HLIL.call(importing(bv, 0x80, "CreateFileW"), HLIL.const(0))),
+        HLIL.if_(HLIL.var(handle), HLIL.ret(HLIL.var(handle))),
+        last,
+    )
+    caller_of(bv, 0x2000)
+    outcomes, learned = run(bv.functions)
+    assert outcomes["sub_2000"].result.mapping["var_10"] == "hFile"  # the function itself is still named
+    assert learned.get("sub_2000") is None or learned["sub_2000"].return_name is None
+    assert outcomes["sub_1000"].result.mapping == {}
+
+
+def test_a_weak_name_derived_from_a_resolved_function_is_not_passed_on():
+    bv = make_view()
+    func = bv.add_function(0x2000)
+    pointer, value = add_var(func, "var_10"), add_var(func, "var_18")
+    func.root = HLIL.block(
+        HLIL.var_init(
+            pointer,
+            HLIL.call(importing(bv, 0x80, "GetProcAddress"), HLIL.const(0), HLIL.const_ptr(0x90, "GetFooBarBaz")),
+        ),
+        HLIL.var_init(value, HLIL.call(HLIL.var(pointer))),
+        HLIL.ret(HLIL.var(value)),
+    )
+    caller_of(bv, 0x2000)
+    outcomes, learned = run(bv.functions)
+    assert outcomes["sub_2000"].result.mapping["var_18"] == "FooBarBaz"
+    assert "sub_2000" not in learned
+    assert outcomes["sub_1000"].result.mapping == {}
+
+
+def test_a_known_return_name_of_a_resolved_function_is_passed_on():
+    bv = make_view()
+    func = bv.add_function(0x2000)
+    pointer, value = add_var(func, "var_10"), add_var(func, "var_18")
+    func.root = HLIL.block(
+        HLIL.var_init(
+            pointer,
+            HLIL.call(importing(bv, 0x80, "GetProcAddress"), HLIL.const(0), HLIL.const_ptr(0x90, "CreateFileW")),
+        ),
+        HLIL.var_init(value, HLIL.call(HLIL.var(pointer), HLIL.const(0))),
+        HLIL.ret(HLIL.var(value)),
+    )
+    caller_of(bv, 0x2000)
+    outcomes, learned = run(bv.functions)
+    assert learned["sub_2000"].return_name == "hFile"
+    assert outcomes["sub_1000"].result.mapping == {"var_8": "hFile"}
+
+
 def test_names_given_by_a_person_are_passed_on_unless_generic():
     bv = make_view()
     func = bv.add_function(0x2000)
