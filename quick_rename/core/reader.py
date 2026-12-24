@@ -105,7 +105,7 @@ def decode_text(data: Union[str, BytesLike], *, limit: int, errors: str = "stric
     if isinstance(data, str):
         if len(data) > limit:
             raise ParseError(f"input is {len(data)} characters long; the limit is {limit}")
-        return data[1:] if data.startswith("﻿") else data
+        return data[1:] if data.startswith("\ufeff") else data
     reader = ByteReader(data, limit=limit)
     encoding = "utf-8"
     for bom, name in _BOMS:

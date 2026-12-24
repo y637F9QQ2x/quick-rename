@@ -129,7 +129,7 @@ def test_author_dependencies_and_minimum_version(manifest):
 
 def test_manifest_file_encoding():
     raw = _read("plugin.json")
-    assert not raw.startswith("﻿") and raw.endswith("\n") and "\r" not in raw
+    assert not raw.startswith("\ufeff") and raw.endswith("\n") and "\r" not in raw
     json.loads(raw)
 
 
@@ -166,7 +166,7 @@ def test_ci_runs_the_full_matrix_with_coverage():
     for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
                    "fail-fast: false", "coverage run", "coverage report"):
         assert needle in ci, needle
-    assert "macos" not in ci.lower()  # macOS runners get cancelled during release waves and fail the run
+    assert "macos" not in ci.lower()  # macOS runners were often cancelled for lack of capacity, which failed the run
     release = _read(os.path.join(".github", "workflows", "release.yml"))
     assert "Vector35/plugin_actions@v1" in release and "workflow_dispatch" in release
 
