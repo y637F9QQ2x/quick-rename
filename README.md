@@ -3,8 +3,8 @@
 Deterministic, rule-based names for Binary Ninja's automatically named variables
 (`var_18`, `rax_1`, `arg2` ...), derived from the code around them. The rules follow
 the variable renaming that Hex-Rays describes for the IDA Pro decompiler (see
-[Prior art](#prior-art)). There is no language model and no network access: the names
-come from fixed rules, so the same function always gets the same names.
+[Prior art](#prior-art)). The names come from fixed rules, with no language model and
+no network access, so the same function always gets the same names.
 
 Before:
 
@@ -17,7 +17,7 @@ CloseHandle(var_20);
 rax_2 = strlen(&var_118);
 ```
 
-After *Quick Rename > Rename Variables*:
+After *Plugins > Quick Rename > Rename Variables*:
 
 ```c
 str_c_windows_win_ini = "C:\\Windows\\win.ini";
@@ -37,17 +37,17 @@ A generic parameter name is only a fallback for any rule: in
 
 ## Installation
 
-Install Quick Rename in Binary Ninja with **Plugins > Manage Extensions**, or clone this
-repository into Binary Ninja's user plugins folder (**Plugins > Open Plugin Folder...**)
+Install Quick Rename in Binary Ninja with *Plugins > Manage Extensions*, or clone this
+repository into Binary Ninja's user plugins folder (*Plugins > Open Plugin Folder...*)
 and restart Binary Ninja.
 
 ## Where the commands are
 
-All commands are in the **Plugins > Quick Rename** menu, in the same submenu of the
-right-click menu (**Plugins > Quick Rename**), and in the command palette
-(Ctrl+P, or Cmd+P on macOS; type "Quick Rename"). To give *Rename Variables* a
-shortcut, open **Edit > Preferences > Keybindings** (or the command palette entry
-*Keybindings*), search for "Quick Rename" and record a key.
+All commands are in the *Plugins > Quick Rename* menu, in the same submenu of the
+right-click menu, and in the command palette (Ctrl+P, or Cmd+P on macOS; type
+"Quick Rename"). To give *Rename Variables* a shortcut, open
+*Edit > Preferences > Keybindings* (or the command palette entry *Keybindings*),
+search for "Quick Rename" and record a key.
 
 ## Rules
 
@@ -61,11 +61,11 @@ settings that turn the rules off.
 |---|---|---|
 | Name Entry Point Parameters | `quick_rename.rules.selfSignature` | Names the function's own parameters when its name has a known signature: `main` (`argc`, `argv`, `envp`), `wmain`, `WinMain`, `wWinMain`, `DllMain`, `DllEntryPoint`, `ServiceMain`, `DriverEntry`, and any function in your signature file. It comes first, so `DllMain`'s first parameter stays `hinstDLL` even when it is passed to another function. |
 | Name Resolved Function Pointers | `quick_rename.rules.resolvedImport` | `p = GetProcAddress(h, "VirtualAlloc")` names `p` `pfnVirtualAlloc` (the prefix is `quick_rename.resolvedFunctionPrefix`). Also `dlsym`, `dlvsym`, `GetProcAddressForCaller`, `MmGetSystemRoutineAddress`, `RtlFindExportedRoutineByName`, `FltGetRoutineAddress`, `NdisGetRoutineAddress` and `LdrGetProcedureAddress` (whose fourth argument receives the address), with the name given directly or through a variable holding the string (also one set by `RtlInitUnicodeString`). Calls through the variable then use the resolved function's parameter and return names: `p(0, 0x1000, 0x3000, 4)` returning into `x` names `x` `mem`. |
-| Name String Variables | `quick_rename.rules.stringConst` | `x = "/etc/fstab"` names `x` `str_etc_fstab`. The same applies to the destination of `strcpy`, `memcpy`, `sprintf`, `swprintf`, `lstrcpy`, `lstrcpyW`, `StringCchCopyW`, `StringCchPrintfExW`, `RtlStringCchCopyW`, `RtlInitUnicodeString`, `RtlCreateUnicodeString` and similar functions (also as `__builtin_` intrinsics) when the source is a literal. printf conversions are dropped; paths keep their last four words, other text its first four. Cyrillic and Greek text is transliterated (`"Привет"` gives `str_privet`); text in other scripts gives `str_u` and six hex digits of a hash, so different strings get different names. |
+| Name String Variables | `quick_rename.rules.stringConst` | `x = "/etc/fstab"` names `x` `str_etc_fstab`. The same applies to the destination of `strcpy`, `memcpy`, `sprintf`, `swprintf`, `lstrcpy`, `lstrcpyW`, `StringCchCopyW`, `StringCchPrintfExW`, `RtlStringCchCopyW`, `RtlInitUnicodeString`, `RtlCreateUnicodeString` and similar functions (also as `__builtin_` intrinsics) when the source is a literal. printf conversions are dropped; paths keep their last four words, other text its first four. Cyrillic and Greek text is transliterated (the Russian greeting "privet", written in Cyrillic, gives `str_privet`); text in other scripts gives `str_u` and six hex digits of a hash, so different strings get different names. |
 | Name Arguments After Parameters | `quick_rename.rules.calleeParam` | `ReadFile(x, ...)` names `x` `hFile`. For `f(&x)` one pointer prefix is removed from the parameter name (`lpNumberOfBytesRead` gives `NumberOfBytesRead`). When `x` is passed to several functions, a specific parameter name beats a generic one from `quick_rename.genericParameterNames` (`hObject`, `ptr`, `buf`, `dest` ...), then the name seen most often wins, then the first one. A generic name is used only when no other rule names the variable, not even in a later pass (generic names are applied after a pass that found no other name), so a return value, member or stored-in name beats it (`x = VirtualAlloc(...); memcpy(x, ...)` gives `mem`, not `dest`). Parameter names shorter than two characters are not used. |
 | Name Return Values | `quick_rename.rules.returnValue` | `x = f(...)` names `x` after `f`: the return name of `f` if one is known (`malloc` gives `mem`, `fopen` gives `fp`, `CreateFileW` gives `hFile`, `sprintf` gives `len`), otherwise `f` without a leading Get, Create, Alloc, Allocate or Open word (`GetProcAddress` gives `ProcAddress`), otherwise `f_result` (see `quick_rename.returnValueFallback`). A function that returns one of its arguments (`strcpy`, `memcpy`, `memset`, `strcat` ...) makes `x` a copy of that argument once the argument has a name, and never gives `strcpy_result`. Objective-C methods are named after the selector (`-[NSData dataWithContentsOfFile:]` gives `data`, `-[NSString initWithFormat:]` gives `string`; for `objc_msgSend` the selector argument is used). Calls of unnamed functions such as `sub_401000` are ignored, unless *Rename Variables in All Functions* (or *in This Function and Its Callees*) already processed that function and every `return` in it gives the same variable with a specific name: `rax = sub_401000()` then gets that name (`hFile` when `sub_401000` returns the result of `CreateFileW`). Generic, generated and numbered names (`hFile_2`) and names made from a callee's own name (`ProcAddress`, `f_result`) are not passed on. |
 | Name Structure Loads | `quick_rename.rules.fieldSource` | `x = obj->hWnd` (or `x = &obj->buffer`) names `x` after the member. An element of a member array gets the singular (`x = obj->items[i]` gives `item`), a value loaded through a pointer member loses one pointer prefix (`x = *obj->ppName` gives `pName`). Generated member names (`field_8`, `__offset(0x8)`) are not used and an `m_` prefix is dropped. |
-| Propagate Names Through Copies | `quick_rename.rules.copyPropagation` | `x = y` where `y` has a meaningful name gives `x` the same name (with a suffix, see below); `y` may also be a named global (`x = g_hInstance` gives `hInstance`, `x = stderr` gives `stderr_2`). Chains of copies are followed. With `quick_rename.copyPropagationBackward`, `x = y` where `x` has a name and `y` is written only once names `y` as well: in `rax_1 = sub_401000(); var_20 = rax_1; ReadFile(var_20, ...)` both get a name. |
+| Propagate Names Through Copies | `quick_rename.rules.copyPropagation` | `x = y` where `y` has a name that is not generated gives `x` the same name (with a suffix, see below); `y` may also be a named global (`x = g_hInstance` gives `hInstance`, `x = stderr` gives `stderr_2`). Chains of copies are followed. With `quick_rename.copyPropagationBackward`, `x = y` where `x` has a name and `y` is written only once names `y` as well: in `rax_1 = sub_401000(); var_20 = rax_1; ReadFile(var_20, ...)` both get a name. |
 | Name Values Stored in Structures | `quick_rename.rules.fieldSink` | `ctx->hFile = x` names `x` `hFile`. Loads from members have priority. |
 | Prefix Pointer Names (off by default) | `quick_rename.rules.pointerPrefix` | Adds `p_` (`pp_` for pointers to pointers) to new names of pointer-typed variables, unless the name already starts with a pointer or handle prefix such as `p`, `lp`, `psz` or `h`. |
 
@@ -85,18 +85,17 @@ A variable may be renamed when its name is one Binary Ninja generated:
   `si`, `fs`, `zero` ...) count only with a numeric suffix;
 - each optionally followed by `_N` (split variables).
 
-Names you gave are never changed, and names from debug information are kept unless
-`quick_rename.renameAnalysisNames` is on (see below). A variable you retyped keeps its
-generated name and still counts as unnamed; a generated-looking name you chose
-yourself is respected: one that is not the default name of the variable's own storage,
+Names you gave and names from the function's prototype are never changed. Names Binary
+Ninja derived itself without anyone choosing them, including names from debug
+information, are kept unless `quick_rename.renameAnalysisNames` is on; with it on,
+Quick Rename may rename those variables too. A variable you retyped keeps its
+generated name and still counts as unnamed. A generated-looking name you chose
+yourself is respected when it is not the default name of the variable's own storage,
 such as `rax` for a stack variable, `var_18` for a register, `var_40` for the stack
 variable at offset -0x18 (whose default is `var_18`) or `arg3` for the first
-parameter. If two variables share a name, neither is renamed. With
-`quick_rename.renameAnalysisNames` also names nobody chose explicitly (names Binary
-Ninja derived itself, including names from debug information) are improved; names from
-the function's prototype are always kept.
+parameter. If two variables share a name, neither is renamed.
 
-New names consist of ASCII letters, digits and underscores, are at most 64
+New names use only ASCII letters, digits and the underscore, are at most 64
 characters long, and never look generated themselves. C and C++ keywords and common
 type names get a trailing underscore (`char_`). When a name is already used by
 another variable, by the function itself, by a function it calls or by a global it
@@ -110,9 +109,10 @@ Quick Rename records the names it gives in the function's metadata. Running it a
 prototype) may refine those names; a name that is still the best one stays as it is.
 Names you change by hand afterwards are yours and are never touched again.
 
-Every command that renames is one undo step (**Edit > Undo**). Once undo is no longer
-practical, **Reset Quick Rename Names** restores the names variables had before Quick
-Rename renamed them, for one function or for all of them.
+Every command that renames is one undo step (*Edit > Undo*). Once undo is no longer
+practical, *Reset Quick Rename Names* restores the names variables had before Quick
+Rename renamed them, for one function or (with *Reset Quick Rename Names in All
+Functions*) for all of them. Variables you renamed by hand since then keep your names.
 
 ## Where parameter names come from
 
@@ -149,22 +149,25 @@ source is consulted.
 
 ## Commands
 
-- **Rename Variables** (function): renames the variables of the current function in
-  one undo step. When nothing could be renamed a message says why; when some names
-  could not be applied, or there are notes about the function, a report lists them
-  (see `quick_rename.showReportAfterRenaming`). Problems of the signature file are
-  shown once for each version of the file (and logged on every run; *Check Signature
+Commands marked (function) work on the function in the current view; the others need
+only an open file.
+
+- *Rename Variables* (function) renames the variables of the current function in one
+  undo step. When nothing could be renamed a message says why; when some names could
+  not be applied, or there are notes about the function, a report lists them (see
+  `quick_rename.showReportAfterRenaming`). Problems of the signature file are shown
+  once for each version of the file (and logged on every run; *Check Signature
   File...* lists them all). When Binary Ninja skipped the analysis of the function, it
-  offers to analyze it.
-- **Rename Variables on This Line** (right-click a line of the High Level IL): renames
-  only the variables used on that line, using the whole function as context.
-- **Preview Renames** (function): shows the names the rules would give, which rule gave
+  offers to analyse it.
+- *Rename Variables on This Line*, from the right-click menu of a High Level IL line,
+  renames only the variables used on that line, using the whole function as context.
+- *Preview Renames* (function) shows the names the rules would give, which rule gave
   each name and the evidence for it (the call and argument, the string, the member, the
   copy), the settings of those rules and which proposals were rejected, without
   changing anything. The function address in the report is a link.
-- **Apply Selected Renames...** (function): lists the proposed names with checkboxes;
-  only the checked ones are applied (one undo step).
-- **Rename Variables in All Functions**: asks for confirmation (see
+- *Apply Selected Renames...* (function) lists the proposed names with checkboxes and
+  applies only the checked ones (one undo step).
+- *Rename Variables in All Functions* asks for confirmation (see
   `quick_rename.confirmAllFunctions`), then renames the variables of every function in
   a cancellable background task; all renames are one undo step. A summary report is
   shown when it finishes: each function links to its address, functions without HLIL
@@ -172,22 +175,22 @@ source is consulted.
   theirs. If you cancel, the renames made so far are kept and one Undo reverts them.
   If an error stops the whole run, nothing is changed and a message says so; an error
   in one function is reported for that function and the others are still renamed.
-- **Rename Variables in This Function and Its Callees** (function): the same run,
-  limited to the current function and every function it calls, directly or indirectly.
-- **Preview Renames in All Functions**: the same run without changing anything; the
+- *Rename Variables in This Function and Its Callees* (function) does the same run for
+  the current function and every function it calls, directly or indirectly.
+- *Preview Renames in All Functions* does the same run without changing anything; the
   report shows how many variables would be renamed in each function.
-- **Reset Quick Rename Names** (function) and
-  **Reset Quick Rename Names in All Functions**: restore the names variables had before Quick Rename renamed them.
-  Variables you renamed since keep your names.
-- **Check Signature File...**: reads the configured signature file (or asks for one)
-  and reports how many prototypes it contains and where the problems are. A file you
-  chose can then be made the signature file.
-- **Export Built-in Signatures...**: saves the built-in list as a signature file, a
+- *Reset Quick Rename Names* (function) and *Reset Quick Rename Names in All Functions*
+  restore the earlier names, as described in
+  [Running again and undoing](#running-again-and-undoing).
+- *Check Signature File...* reads the configured signature file (or asks for one) and
+  reports how many prototypes it contains and where the problems are. A file you chose
+  can then be made the signature file.
+- *Export Built-in Signatures...* saves the built-in list as a signature file, a
   starting point for your own.
-- **Export Function Model...** (function): saves the model the rules see for the
-  current function as JSON, useful for reporting a wrong name without sharing the
-  binary. The model contains the function's string literals, the names of the
-  functions and globals it uses and its variable types: review it before sharing it.
+- *Export Function Model...* (function) saves the model the rules see for the current
+  function as JSON, so a wrong name can be reported without sharing the binary. The
+  model contains the function's string literals, the names of the functions and
+  globals it uses and its variable types: review it before sharing it.
 
 ## Settings
 
@@ -221,7 +224,7 @@ resource scope), so each database can have its own signature file and rules.
 
 ## Signature files
 
-A signature file is C: function prototypes, each ending with `;`. An optional
+A signature file holds C function prototypes, each ending with `;`. An optional
 `-> name` after the parameter list sets the name for a variable that receives the
 return value; without it a built-in return name is kept. `-> =param` says that the
 function returns that parameter, so the variable receiving the result is a copy of
@@ -248,7 +251,7 @@ are read, and the rest of a larger file is reported and ignored.
 ## Limitations
 
 - The rules only see High Level IL. Functions whose analysis was skipped (for
-  example because they are too large) are not renamed until they are analyzed.
+  example because they are too large) are not renamed until they are analysed.
 - Names are heuristics and can be wrong: a `Get...` function that returns a status
   rather than the thing it names still gives a name such as `WindowRect` (from
   `GetWindowRect`, which returns a BOOL).
@@ -316,22 +319,21 @@ Ninja against a stand-in for its API in `tests/fake_binaryninja`; when a Binary 
 installation is found, `tests/test_api_conformance.py` also checks the stand-in and
 the API members the plugin uses against the real API's Python sources.
 
+These are the commands CI runs on Python 3.10 to 3.13:
+
 ```
-python -m pip install pytest
-python -m pytest tests/ -v
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
 ```
+
+`coverage report` fails when the line and branch coverage of `quick_rename/core` is
+below 90%. `python -m pytest tests/ -v` runs the tests without coverage.
 
 | Environment variable | Effect |
 |---|---|
 | `BN_API_PATH` | Binary Ninja's `python` directory (the one holding the `binaryninja` package), for `tests/test_api_conformance.py` when the installation is not in a default location. |
 | `QUICK_RENAME_PERF` | Set to any non-empty value to also check the wall-clock budgets of the tests that bound the work of the parsers and the engine (off by default, as shared CI runners are too slow for fixed budgets). |
-
-Coverage of the core package (requires `coverage`):
-
-```
-python -m coverage run -m pytest tests/
-python -m coverage report
-```
 
 `.github/workflows/release.yml` is the release workflow of Vector 35's
 [sample_plugin](https://github.com/Vector35/sample_plugin) (MIT license), copied
