@@ -149,8 +149,8 @@ source is consulted.
 
 ## Commands
 
-Commands marked (function) work on the function in the current view; the others need
-only an open file.
+Commands marked (function) work on the function in the current view. *Rename Variables
+on This Line* needs a selected High Level IL line; the others need only an open file.
 
 - *Rename Variables* (function) renames the variables of the current function in one
   undo step. When nothing could be renamed a message says why; when some names could
